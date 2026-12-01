@@ -1,0 +1,62 @@
+import { parseArgs } from "node:util";
+import { pathToFileURL } from "node:url";
+import { assertNode22, THINKING_LEVELS } from "./common.ts";
+import type { RunOptions, Thinking } from "./common.ts";
+import { run } from "./run.ts";
+
+const HELP = `用法：
+  node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
+    [--dry-run]
+    [--scout-model <provider/id> --worker-model <provider/id>]
+    [--scout-thinking <level> --worker-thinking <level>]
+
+角色：plain、lead，以及 vendor/pi-lead/agents/*.md（目前 scout、worker）。
+lead 固定交互 TUI 模式，其他角色固定单次 JSON 模式；--dry-run 只准备产物并打印 Docker 命令。
+thinking: ${THINKING_LEVELS.join(" | ")}
+`;
+
+function model(value: string | undefined, required = false): string | undefined {
+	if (value === undefined && !required) return undefined;
+	if (!value || !/^[a-zA-Z0-9_.-]+\/[^\s]+$/.test(value)) throw new Error("model 必须为 provider/id");
+	return value;
+}
+
+function thinking(value: string | undefined, required = false): Thinking | undefined {
+	if (value === undefined && !required) return undefined;
+	if (!THINKING_LEVELS.includes(value as Thinking)) throw new Error(`thinking 必须为：${THINKING_LEVELS.join(", ")}`);
+	return value as Thinking;
+}
+
+export function parseCli(argv: string[]): RunOptions | undefined {
+	const { values, positionals } = parseArgs({
+		args: argv, allowPositionals: true, strict: true,
+		options: {
+			task: { type: "string" }, role: { type: "string" }, model: { type: "string" }, thinking: { type: "string" },
+			"dry-run": { type: "boolean" },
+			"scout-model": { type: "string" }, "worker-model": { type: "string" },
+			"scout-thinking": { type: "string" }, "worker-thinking": { type: "string" },
+			help: { type: "boolean", short: "h" },
+		},
+	});
+	if (values.help || !argv.length) return undefined;
+	if (positionals.length !== 1 || positionals[0] !== "run") throw new Error("只支持 run 命令；用 --help 查看用法");
+	if (!values.task || !values.role) throw new Error("必须指定 --task 和 --role");
+	return {
+		task: values.task, role: values.role, model: model(values.model, true)!, thinking: thinking(values.thinking, true)!,
+		scoutModel: model(values["scout-model"]), workerModel: model(values["worker-model"]),
+		scoutThinking: thinking(values["scout-thinking"]), workerThinking: thinking(values["worker-thinking"]),
+		dryRun: values["dry-run"],
+	};
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		assertNode22();
+		const options = parseCli(process.argv.slice(2));
+		if (options) process.exitCode = await run(options);
+		else console.log(HELP);
+	} catch (error) {
+		console.error(`错误：${(error as Error).message}`);
+		process.exitCode = 1;
+	}
+}

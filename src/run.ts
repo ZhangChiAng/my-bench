@@ -1,0 +1,221 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { cp, lstat, mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
+import type { RunOptions } from "./common.ts";
+import { collect } from "./collect.ts";
+import { providerEnvNames } from "./providers.ts";
+import { loadRoles, piArgs, prepareRole } from "./roles.ts";
+
+export interface ContainerConfig {
+	runDir: string;
+	image: string;
+	pi: string[];
+	interactive: boolean;
+	authPath?: string;
+	envNames: string[];
+	name: string;
+}
+
+export function dockerArgs(config: ContainerConfig): string[] {
+	const args = ["run", "--rm", "--init", "--name", config.name];
+	if (config.interactive) args.push("-it");
+	for (const [host, container] of [["workspace", "workspace"], ["agent", "agent"], ["sessions", "sessions"]]) {
+		const source = join(config.runDir, host);
+		if (source.includes(":")) throw new Error("挂载路径不能包含冒号");
+		args.push("-v", `${source}:/${container}:rw`);
+	}
+	if (config.authPath) {
+		if (config.authPath.includes(":")) throw new Error("auth.json 路径不能包含冒号");
+		args.push("-v", `${config.authPath}:/agent/auth.json:rw`);
+	}
+	args.push("-e", "PI_CODING_AGENT_DIR=/agent");
+	for (const name of config.envNames) args.push("-e", name);
+	args.push(config.image, "pi", ...config.pi);
+	return args;
+}
+
+export async function initializeWorkspace(repo: string, runDir: string): Promise<string> {
+	const workspace = join(runDir, "workspace");
+	await copyTree(repo, workspace);
+	git(workspace, ["init", "--template=", "--initial-branch=main"]);
+	git(workspace, ["config", "user.name", "my-bench"]);
+	git(workspace, ["config", "user.email", "bench@localhost"]);
+	git(workspace, ["add", "-A"]);
+	git(workspace, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Benchmark baseline"]);
+	const baseline = git(workspace, ["rev-parse", "HEAD"]);
+	// Kept outside the mounted workspace: the model cannot replace our diff's Git config/hooks.
+	await cp(join(workspace, ".git"), join(runDir, "baseline.git"), { recursive: true });
+	return baseline;
+}
+
+async function authFile(): Promise<string | undefined> {
+	const path = join(homedir(), ".pi/agent/auth.json");
+	try {
+		const stat = await lstat(path);
+		if (!stat.isFile()) throw new Error("auth.json 必须是普通文件（不自动创建或跟随符号链接）");
+		return path;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+function dockerOutput(args: string[]): string {
+	return execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }).trim();
+}
+
+/** Check the image snapshot before any provider request, including repository-specific images. */
+function inspectImage(image: string, sha256: string): string {
+	const id = dockerOutput(["image", "inspect", "--format", "{{.Id}}", image]);
+	const probe = `const fs=require('node:fs'); console.log(JSON.stringify({pi:require('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version,vendor:JSON.parse(fs.readFileSync('/opt/pi-lead/VENDOR.json','utf8')).sha256}));`;
+	const info = JSON.parse(dockerOutput(["run", "--rm", "--entrypoint", "node", id, "-e", probe]));
+	if (info.pi !== PI_VERSION || info.vendor !== sha256) throw new Error("镜像中的 pi/pi-lead 与本仓库不一致，请重建基础镜像和题源镜像");
+	return id;
+}
+
+async function executeDocker(args: string[], interactive: boolean, runDir: string, containerName: string) {
+	const stdout = interactive ? undefined : await open(join(runDir, "events.jsonl"), "w", 0o600);
+	const stderr = interactive ? undefined : await open(join(runDir, "stderr.log"), "w", 0o600);
+	let receivedSignal: NodeJS.Signals | undefined;
+	let stopping: Promise<void> | undefined;
+	const stop = (signal: NodeJS.Signals) => {
+		receivedSignal = signal;
+		// Wait for container shutdown, not merely for the Docker client to exit.
+		stopping ??= new Promise<void>((resolve) => {
+			const stopper = spawn("docker", ["stop", "-t", "10", containerName], { stdio: "ignore" });
+			stopper.once("error", () => resolve());
+			stopper.once("close", () => resolve());
+		});
+	};
+	const onInterrupt = () => stop("SIGINT");
+	const onTerminate = () => stop("SIGTERM");
+	process.on("SIGINT", onInterrupt);
+	process.on("SIGTERM", onTerminate);
+	try {
+		return await new Promise<{ exitCode: number; signal: string | null }>((resolve, reject) => {
+			const child = spawn("docker", args, { stdio: interactive ? "inherit" : ["ignore", stdout!.fd, stderr!.fd] });
+			child.on("error", reject);
+			child.on("close", (code, signal) => resolve({ exitCode: code ?? (receivedSignal === "SIGINT" ? 130 : 1), signal: receivedSignal ?? signal }));
+		});
+	} finally {
+		await stopping;
+		process.off("SIGINT", onInterrupt);
+		process.off("SIGTERM", onTerminate);
+		await stdout?.close();
+		await stderr?.close();
+		// A disconnected/killed client can leave a container alive despite --rm.
+		try { execFileSync("docker", ["rm", "-f", containerName], { stdio: "ignore", timeout: 30_000 }); }
+		catch { /* Normally already removed by docker run --rm. */ }
+	}
+}
+
+export async function prepareRun(options: RunOptions, root = ROOT) {
+	if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(options.task)) throw new Error("task 必须是 tasks/ 下的单个目录名");
+	const taskDir = join(root, "tasks", options.task);
+	if (!inside(join(root, "tasks"), await realpath(taskDir))) throw new Error("题目目录不能指向 tasks/ 外部");
+	const repo = join(taskDir, "repo");
+	if (!(await lstat(repo)).isDirectory()) throw new Error("repo/ 必须是目录，不能是符号链接");
+	for (const file of ["task.json", "prompt.md"]) {
+		if (!(await lstat(join(taskDir, file))).isFile()) throw new Error(`${file} 必须是普通文件`);
+	}
+	const task = JSON.parse(await readFile(join(taskDir, "task.json"), "utf8"));
+	if (!task || typeof task !== "object" || Array.isArray(task) || Object.keys(task).some((key) => key !== "image")) throw new Error("task.json 只能包含可选的 image 字段");
+	if (task.image !== undefined && (typeof task.image !== "string" || !task.image.trim() || task.image.startsWith("-") || /\s/.test(task.image))) throw new Error("task.json.image 无效");
+	const prompt = await readFile(join(taskDir, "prompt.md"), "utf8");
+	if (!prompt.trim()) throw new Error("prompt.md 不能为空");
+	const vendorDir = join(root, "vendor/pi-lead");
+	const vendor = JSON.parse(await readFile(join(vendorDir, "VENDOR.json"), "utf8"));
+	if (await treeHash(vendorDir) !== vendor.sha256) throw new Error("vendor/pi-lead 内容与 VENDOR.json 不符，请通过同步脚本更新");
+	const role = (await loadRoles(vendorDir)).get(options.role);
+	if (!role) throw new Error(`未知角色：${options.role}`);
+	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
+	const interactive = role.interactive;
+	const id = `${new Date().toISOString().replace(/[:.]/g, "-")}_${safeSegment(options.task)}_${safeSegment(options.role)}_${safeSegment(options.model)}_${options.thinking}_${randomUUID().slice(0, 8)}`;
+	const runDir = join(root, "runs", id);
+	await mkdir(runDir, { recursive: true, mode: 0o700 });
+	for (const name of ["agent", "sessions"]) await mkdir(join(runDir, name), { mode: 0o700 });
+	const baseline = await initializeWorkspace(repo, runDir);
+	await prepareRole(join(runDir, "agent"), role, options);
+	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
+	const image = task.image ?? BASE_IMAGE;
+	const config: ContainerConfig = {
+		runDir, image, interactive, pi: piArgs(role, options, prompt),
+		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
+	};
+	const meta = {
+		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
+		piVersion: PI_VERSION, piLead: vendor, image, imageId: null as string | null, baseline,
+		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
+		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
+		createdAt: new Date().toISOString(), startedAt: null as string | null, endedAt: null as string | null,
+		durationMs: null as number | null, exitCode: null as number | null, signal: null as string | null,
+		status: options.dryRun ? "dry-run" : "prepared", errors: [] as string[],
+	};
+	return { runDir, baseline, config, meta };
+}
+
+export async function run(options: RunOptions): Promise<number> {
+	if (!options.dryRun && options.role === "lead" && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error("lead 角色需要交互式终端；请在终端中运行");
+	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
+	const lockPath = join(ROOT, "runs/.run.lock");
+	let locked = false;
+	if (!options.dryRun) {
+		try {
+			const lock = await open(lockPath, "wx", 0o600);
+			locked = true;
+			await lock.writeFile(`${process.pid}\n`);
+			await lock.close();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("已有运行锁 runs/.run.lock；不要并发刷新 OAuth。确认无运行后可手动删除旧锁。");
+			throw error;
+		}
+	}
+	try {
+		const { runDir, baseline, config, meta } = await prepareRun(options);
+		await json(join(runDir, "meta.json"), meta);
+		console.log(`产物目录：${runDir}`);
+		if (options.dryRun) {
+			const args = dockerArgs(config);
+			await json(join(runDir, "command.json"), { command: "docker", args });
+			console.log(shellCommand("docker", args));
+			return 0;
+		}
+		meta.startedAt = new Date().toISOString();
+		const started = performance.now();
+		try {
+			meta.imageId = inspectImage(config.image, meta.piLead.sha256);
+			config.image = meta.imageId;
+			const args = dockerArgs(config);
+			await json(join(runDir, "command.json"), { command: "docker", args });
+			meta.status = "running";
+			await json(join(runDir, "meta.json"), meta);
+			console.log(shellCommand("docker", args));
+			const outcome = await executeDocker(args, config.interactive, runDir, config.name);
+			meta.exitCode = outcome.exitCode;
+			meta.signal = outcome.signal;
+			if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
+		} catch (error) {
+			meta.errors.push((error as Error).message);
+		} finally {
+			meta.endedAt = new Date().toISOString();
+			meta.durationMs = Math.round(performance.now() - started);
+			try {
+				const result = await collect(runDir, baseline);
+				meta.errors.push(...result.errors);
+				if (result.usage.failures.length) meta.errors.push(`会话中记录 ${result.usage.failures.length} 个模型/子 agent 失败，见 usage.json`);
+				if (result.usage.warnings.length) meta.errors.push(`会话收集有 ${result.usage.warnings.length} 个警告，见 usage.json`);
+				console.log(`usage 合计：${JSON.stringify(result.usage.total)}`);
+			} catch (error) { meta.errors.push(`收集失败：${(error as Error).message}`); }
+			meta.status = meta.exitCode === 0 && !meta.errors.length ? "completed" : "failed";
+			await json(join(runDir, "meta.json"), meta);
+		}
+		console.log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
+		for (const error of meta.errors) console.error(error);
+		return meta.exitCode || (meta.errors.length ? 1 : 0);
+	} finally {
+		if (locked) await rm(lockPath, { force: true });
+	}
+}

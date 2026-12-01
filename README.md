@@ -1,0 +1,176 @@
+# my-bench
+
+私有 SWE benchmark 的第一阶段运行环境。被测对象是**不同模型 × thinking 在同一版本 pi 上的表现**，不是不同 agent 产品。每次在独立 Docker 容器中跑一个任务，保存会话、代码 diff 和 usage，供人工评审。
+
+目前不做出题、脱敏、自动审计/评分、报告工具、题源仓库镜像、盲评、预算限制或重复采样。`_smoke` 只验证环境通路，不是正式评测题。
+
+## 快速开始
+
+需要 Docker、宿主机 Git、**Node 22**（建议最新 22.x）。TypeScript 使用 Node 原生 type stripping；没有 npm 依赖、无需安装或构建。代码中保留 `.ts` import 后缀。
+
+```bash
+cd ~/Dev/my-bench
+node --version                 # 应为 v22.x
+docker info
+docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
+node --test tests/*.test.ts
+
+node src/cli.ts run --task _smoke --role plain \
+	--model deepseek/deepseek-flash --thinking off
+```
+
+直接使用宿主机 Node 22（本机为 22.23.5），无需下载仓库内的 Node 分发包或调整 PATH。
+
+## 目录
+
+```text
+src/                 CLI、准备/启动容器、角色映射、usage/diff 收集
+scripts/             手动同步 pi-lead 的脚本
+vendor/pi-lead/      从指定 commit 的工作区白名单复制的固定副本
+images/base/         基础镜像 Dockerfile；上下文是仓库根目录
+tasks/<id>/          prompt.md + task.json + repo/
+runs/<run-id>/       每次运行的全部产物，不进 Git
+tests/               无网络、无模型调用的 Node 原生测试
+```
+
+逐文件说明见 [FILES.md](FILES.md)，真实冒烟结果见 [SMOKE.md](SMOKE.md)，派生镜像说明见 [images/README.md](images/README.md)。
+
+## 任务的最小格式
+
+```text
+tasks/my-task/
+├── prompt.md        首条用户消息，交互和单次模式都会发送
+├── task.json        {} 或 { "image": "my-bench/my-repo:local" }
+└── repo/            初始代码；可以是空目录
+```
+
+`task.json` 必须存在，但 `image` 可省略，默认 `my-bench/base:pi-1.7.0`。任务 ID 必须是单个目录名，不能穿越路径。空 `repo/` 克隆后需手动 `mkdir`（Git 不记录空目录）。
+
+运行时复制 `repo/`，排除任何层级的 `.git`，不改变题目原件；拒绝特殊文件、绝对符号链接和指向目录外的链接。workspace 在宿主机以固定 `my-bench <bench@localhost>` 创建初始提交，空仓库也能初始化。题目内 `AGENTS.md` 会保留并交给 pi 读取。
+
+## 运行命令
+
+```bash
+node src/cli.ts run --task <id> --role <role> \
+	--model <provider/id> --thinking <level> \
+	[--dry-run] \
+	[--scout-model <provider/id>] [--worker-model <provider/id>] \
+	[--scout-thinking <level>] [--worker-thinking <level>]
+```
+
+thinking：`off | minimal | low | medium | high | xhigh | max`。pi 会根据模型能力调整实际级别；命令的请求值记录在 meta，实际值在原始会话及 `usage.actualModels`。请使用完整且准确的模型 ID，避免 pi 的模糊匹配影响比较。
+
+运行模式由角色决定，不能通过命令行覆盖：`lead` 固定使用交互 TUI，需要真实终端；`plain`、`scout`、`worker` 固定使用单次 JSON 模式。
+
+| 角色 | 提示词/工具来源 | 模式 |
+|---|---|---|
+| `plain` | 普通 pi，无追加角色提示词和工具限制；禁用扩展 | 单次 JSON |
+| `scout` | 副本 `agents/scout.md` 正文和 frontmatter tools | 单次 JSON |
+| `worker` | 副本 `agents/worker.md`；当前没有 tools 字段，保留 pi 默认工具 | 单次 JSON |
+| `lead` | 显式加载 `/opt/pi-lead --lead`；由副本提供 lead 提示词和真实 subagent 工具 | 交互 TUI |
+
+所有顶层角色带 `-ns -np -a --model ... --thinking ... --session-dir /sessions` 和 `-ne`，**不带 `-nc`**。lead 另带 `-e /opt/pi-lead --lead`。standalone 角色的追加提示词去掉 frontmatter 后写入 `agent/role-prompt.md`。
+
+角色不是固定枚举：`agents/*.md` 按 frontmatter 的 name 自动注册为独立角色；模式定义在 `src/roles.ts` 的数据表中。当前解析器覆盖副本使用的简单 frontmatter，以及 tools 的 CSV、内联列表、缩进列表；不是通用 YAML 解析器，不支持的 tools 格式会明确报错。没有 tools 或空 tools 与上游一样表示 pi 默认工具。
+
+当前副本没有 `agents/lead.md`，因此 `lead` 是真实 pi-lead 联合测试，不凭空编造独立 lead 提示词。若以后需要独立 lead 基线，可以在源包增加一个不同 name 的 agent 定义，再手动同步。
+
+```bash
+# 独立侦察 / 实现
+node src/cli.ts run --task _smoke --role scout --model deepseek/deepseek-flash --thinking low
+node src/cli.ts run --task _smoke --role worker --model deepseek/deepseek-flash --thinking off
+
+# lead 固定打开交互 TUI；需要真实终端
+node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking high
+
+# 联合测试，子 agent 默认继承此次 lead 的模型/thinking，可分别覆盖
+node src/cli.ts run --task _smoke --role lead \
+	--model deepseek/deepseek-flash --thinking high \
+	--scout-model deepseek/deepseek-flash --scout-thinking off \
+	--worker-model deepseek/deepseek-flash --worker-thinking low
+
+# 只准备 workspace/config，打印最终 Docker 命令，不启动容器、不调用模型
+node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking off --dry-run
+```
+
+`--dry-run` 仍会创建一个 runs 目录，meta 状态为 `dry-run`，不要求终端。`lead` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端；退出 pi 后才收集产物。`plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
+
+启动失败、模型错误或中断时尽量保留并收集已有产物。`meta.exitCode` 保留真实 Docker/pi 退出码；未启动则为 null。若 pi 返回 0 但会话显示模型/子 agent 失败或收集不完整，CLI 仍返回 1，见 meta.errors。这不是质量评分；产物正确与否完全由人判断。
+
+## 凭证与隔离边界
+
+实际 agent 容器只挂载：
+
+1. 本次 `workspace/` → `/workspace`，读写；
+2. 本次全新 `agent/` → `/agent`，读写；
+3. 本次 `sessions/` → `/sessions`，读写；
+4. 若存在，**单文件** `~/.pi/agent/auth.json` → `/agent/auth.json`，读写。
+
+设置 `PI_CODING_AGENT_DIR=/agent`，不挂载宿主机 home、`~/.pi` 目录、pi 安装目录、其他仓库或 Docker socket。auth 不存在就跳过，不会在宿主机创建它；程序不解析/复制/手工改写 auth，只让容器内 pi 通过挂载读取及刷新。API key 和相关 provider 配置只透传宿主机已设置的白名单变量，使用 `-e NAME`，日志和 command.json 中不包含变量值。完整清单见 `src/providers.ts`，来源是 pi 1.7.0 的 providers.md。
+
+**不要并发运行**，尤其不要让多个容器或宿主机 pi 同时刷新同一个 OAuth 凭证。运行器用 `runs/.run.lock` 阻止同仓库的并发运行，但无法协调其他仓库或宿主机 pi。被 SIGKILL/机器重启中断后，先确认没有残留 `my-bench-*` 容器和运行进程，再删除旧锁。
+
+使用 root 容器便于刷新 token；Linux 宿主机上的产物可能归 root 所有。Docker 会在本次 agent 目录留下空 auth 挂载点，这是正常的，不是凭证副本。OAuth 刷新会写回原 auth 文件，是授权的唯一凭证更新通路。
+
+这里是文件系统隔离，不是严格的秘密/网络隔离：agent 可以读到挂载的凭证和透传环境变量，网络不受限制，也可能访问宿主机暴露的网络服务。不要拿它执行不可信攻击题；不要公开 runs，会话和源码可能包含敏感信息。宿主机自定义 models.json、凭证 helper、AWS profile 和 Google ADC 文件不会自动进入容器，需要文件的认证方式暂不支持。
+
+### 联合测试的已知上游行为
+
+保留 pi-lead 副本原样，没有改写它的子进程启动逻辑。子 agent 继承 `PI_CODING_AGENT_DIR`、凭证和容器边界，模型/thinking 从本次 `lead.json` 读取，工具和提示词来自镜像内同一副本；完整消息保存在主会话 subagent 结果中。
+
+**pi-lead 子进程不会原样继承主进程的 `-ns/-np/-a/-ne` flags**，而是使用副本的既有启动参数。因此带 `.pi/` 项目资源的题目在联合测试中可能影响子 agent。第一阶段没有修改/过滤题目配置，也没有改 vendor；正式做这类题前应人工检查该差异。独立 scout/worker/plain 测试的 flags 不受影响。
+
+scout 的 tools 包含 bash，因此“只读侦察”是角色约定，**不是文件写入权限沙箱**。冒烟题显式要求写文件，scout 用 bash 完成了写入；正式侦察题请给出只读任务。
+
+## 固定与同步 pi-lead
+
+pi 固定在镜像中：`@earendil-works/pi-coding-agent@1.7.0`。运行器不调用宿主机 pi。
+
+```bash
+node scripts/sync-pi-lead.ts                    # 默认 ~/Dev/pi-lead
+# 或 node scripts/sync-pi-lead.ts /path/to/pi-lead
+
+git diff -- vendor/pi-lead
+docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
+# 若有题源镜像，也重建它们
+node --test tests/*.test.ts
+git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
+```
+
+脚本只读取来源仓库，复制 `package.json.files` 中的实际路径和 package.json 本身；不会修改外部 pi-lead 或 `~/.pi`，也不执行 npm 生命周期。VENDOR.md / VENDOR.json 记录来源 commit、同步 UTC 时间、整个来源工作区的未提交状态及副本内容 SHA-256。若工作区有改动，复制的是白名单内的**实际工作区内容**，所以不能只依赖 commit 复现。暂不支持 files 的 glob/否定规则，遇到会报错而不是悄悄扩大复制范围。
+
+不要直接改 vendor 文件：运行前校验内容 hash，镜像中的快照标识也必须匹配；请在来源完成修改后显式同步。外部 pi-lead 的后续升级不会自动影响 benchmark。
+
+## 产物
+
+每次运行目录名包含 UTC 时间、任务、角色、安全化后的模型、thinking 和随机短 ID：
+
+| 路径 | 内容 |
+|---|---|
+| `meta.json` | 请求配置、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
+| `prompt.md` | 此次首条消息的快照 |
+| `command.json` | 实际 Docker argv，凭证只有变量名和挂载路径 |
+| `agent/` | 本次独立 pi 配置、角色提示词、lead.json，以及 pi 自己生成的状态 |
+| `workspace/` | 独立 Git 仓库及 agent 修改后的代码，可直接人工检查 |
+| `sessions/*.jsonl` | 主会话完整记录；子 agent 完整消息在 subagent 工具结果 details.results[].messages |
+| `events.jsonl` | 仅非交互：原始 JSON 事件流，不拿它重复累计 usage |
+| `stderr.log` | 仅非交互：原始标准错误 |
+| `diff.patch` | 对初始基线的 binary-safe Git diff，包含未忽略的新文件、修改和删除 |
+| `usage.json` | 主模型、各子 agent、额外会话开销及合计，含调用明细、实际主模型、警告/失败记录 |
+| `baseline.git/` | 宿主机保留的可信初始 Git 元数据，不挂载；防止 agent 改写 .git/config 后触发宿主机 hooks/filters |
+
+收集使用可信 Git 元数据和临时 index 执行 `git add -A` + `git diff --cached <baseline>`，不向 workspace 新增提交、不改 workspace 的 index、不 reset 掉产物。workspace 因 agent 修改而 dirty 是正常现象，新增文件仍显示为 untracked；它不是一次伪造的“干净提交”。遵守 `.gitignore`，不收集忽略的新文件、空目录或 Git 无法表达的文件元数据。
+
+usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事件流中的 message_end/agent_end。`main` 累加 assistant usage；`subagents.total/byAgent/calls` 仅累加 `details.results[].usage`，不再加里面的 messages（否则双计）。`overhead` 另收集 usage/compaction/branch_summary 条目的开销；`total = main + subagents.total + overhead`。
+
+每份用量包含 `input/output/cacheRead/cacheWrite/totalTokens/cost/turns`。cost 是 pi 模型目录的美元估算，不等于账单，OAuth 套餐也不一定按此计费；reasoning 已包含在 output，不重复加。分支/fork 的复制 entry 会去重，中断产生的坏行会给出警告而不吞掉整份结果。强制中止且未落盘的调用无法从 session 恢复其 usage；子 agent 统计忠实使用上游摘要。
+
+## 验证
+
+```bash
+node --test tests/*.test.ts
+```
+
+测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。测试临时文件只在本仓库 `runs/` 中创建并清理，不调用 Docker 或模型。
+
+历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。

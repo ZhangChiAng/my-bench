@@ -1,0 +1,7 @@
+**
+!images/
+!images/base/
+!images/base/Dockerfile
+!vendor/
+!vendor/pi-lead/
+!vendor/pi-lead/**

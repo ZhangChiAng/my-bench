@@ -1,0 +1,17 @@
+{
+	"source": "/Users/chaly/Dev/pi-lead",
+	"commit": "cae261cf86e81a72a672748e85dda9f61e396d8a",
+	"dirty": false,
+	"status": [],
+	"syncedAt": "2026-12-02T14:44:02.624Z",
+	"files": [
+		"package.json",
+		"index.ts",
+		"src",
+		"agents",
+		"plan-format.md",
+		"README.md",
+		"CHANGELOG.md"
+	],
+	"sha256": "fa2c69eeddda495d00116ec5f267e362e835289986282648005acaaf2d7208ae"
+}
