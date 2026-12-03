@@ -25,6 +25,7 @@ node src/cli.ts run --task _smoke --role plain \
 
 ```text
 src/                 CLI、准备/启动容器、角色映射、usage/diff 收集
+config/pi/           仓库固定的容器 pi 默认配置和请求扩展
 scripts/             手动同步 pi-lead 的脚本
 vendor/pi-lead/      从指定 commit 的工作区白名单复制的固定副本
 images/base/         基础镜像 Dockerfile；上下文是仓库根目录
@@ -64,12 +65,12 @@ thinking：`off | minimal | low | medium | high | xhigh | max`。pi 会根据模
 
 | 角色 | 提示词/工具来源 | 模式 |
 |---|---|---|
-| `plain` | 普通 pi，无追加角色提示词和工具限制；禁用扩展 | 单次 JSON |
+| `plain` | 普通 pi，无追加角色提示词和工具限制；仅加载下述 Fast 请求扩展 | 单次 JSON |
 | `scout` | 副本 `agents/scout.md` 正文和 frontmatter tools | 单次 JSON |
 | `worker` | 副本 `agents/worker.md`；当前没有 tools 字段，保留 pi 默认工具 | 单次 JSON |
 | `lead` | 显式加载 `/opt/pi-lead --lead`；由副本提供 lead 提示词和真实 subagent 工具 | 交互 TUI |
 
-所有顶层角色带 `-ns -np -a --model ... --thinking ... --session-dir /sessions` 和 `-ne`，**不带 `-nc`**。lead 另带 `-e /opt/pi-lead --lead`。standalone 角色的追加提示词去掉 frontmatter 后写入 `agent/role-prompt.md`。
+所有顶层角色带 `-ns -np -a --model ... --thinking ... --session-dir /sessions` 和 `-ne`，**不带 `-nc`**。统一显式加载 `-e /agent/extensions/openai-codex-fast.ts`，仅调整 Codex 的服务档位，不追加提示词、工具或修改 thinking；其他自动发现的扩展仍禁用。lead 另带 `-e /opt/pi-lead --lead`。standalone 角色的追加提示词去掉 frontmatter 后写入 `agent/role-prompt.md`。
 
 角色不是固定枚举：`agents/*.md` 按 frontmatter 的 name 自动注册为独立角色；模式定义在 `src/roles.ts` 的数据表中。当前解析器覆盖副本使用的简单 frontmatter，以及 tools 的 CSV、内联列表、缩进列表；不是通用 YAML 解析器，不支持的 tools 格式会明确报错。没有 tools 或空 tools 与上游一样表示 pi 默认工具。
 
@@ -96,6 +97,17 @@ node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --
 `--dry-run` 仍会创建一个 runs 目录，meta 状态为 `dry-run`，不要求终端。`lead` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端；退出 pi 后才收集产物。`plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
 
 启动失败、模型错误或中断时尽量保留并收集已有产物。`meta.exitCode` 保留真实 Docker/pi 退出码；未启动则为 null。若 pi 返回 0 但会话显示模型/子 agent 失败或收集不完整，CLI 仍返回 1，见 meta.errors。这不是质量评分；产物正确与否完全由人判断。
+
+### GPT 默认配置
+
+每次准备运行时，将仓库 `config/pi/` 复制到本次独立 `agent/`，不读取或挂载宿主机的 models/settings/扩展：
+
+- `openai-codex` 的请求默认使用 **Fast**：请求体加入 `service_tier: "priority"`，保留原有 reasoning/thinking。
+- `openai-codex/gpt-6-astra` 的 `contextWindow` 固定为 **872000（872k）**；其他模型的上下文窗口不变。
+
+单次、交互和所有角色均适用。lead 子 agent 继承 `/agent`，自动发现同一 Fast 扩展并读取同一 `models.json`，即使只有子 agent 使用 GPT 也生效。不修改 vendor，不改变模型选择和 `--thinking` 参数。Fast 是否获准由服务端决定，可能消耗更多额度；872k 是 pi 的模型元数据覆盖，不会提高服务端限制。
+
+无需重建镜像；仅对新准备的运行生效，不修改已有运行或正在运行的容器。配置和扩展副本保留在每次运行的 `agent/models.json`、`agent/extensions/openai-codex-fast.ts`。
 
 ## 凭证与隔离边界
 
@@ -150,7 +162,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 | `meta.json` | 请求配置、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
 | `prompt.md` | 此次首条消息的快照 |
 | `command.json` | 实际 Docker argv，凭证只有变量名和挂载路径 |
-| `agent/` | 本次独立 pi 配置、角色提示词、lead.json，以及 pi 自己生成的状态 |
+| `agent/` | 本次独立 pi 配置（含 models.json 和 Fast 扩展）、角色提示词、lead.json，以及 pi 自己生成的状态 |
 | `workspace/` | 独立 Git 仓库及 agent 修改后的代码，可直接人工检查 |
 | `sessions/*.jsonl` | 主会话完整记录；子 agent 完整消息在 subagent 工具结果 details.results[].messages |
 | `events.jsonl` | 仅非交互：原始 JSON 事件流，不拿它重复累计 usage |
@@ -171,6 +183,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。测试临时文件只在本仓库 `runs/` 中创建并清理，不调用 Docker 或模型。
+测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。测试临时文件只在本仓库 `runs/` 中创建并清理，不调用 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。

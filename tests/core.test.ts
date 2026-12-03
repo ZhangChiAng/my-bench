@@ -60,6 +60,10 @@ test("vendored roles preserve tools, prompt and role-defined interactivity", asy
 		assert.ok(args.includes("-ns") && args.includes("-np") && args.includes("-a"));
 		assert.ok(!args.includes("-nc"));
 		assert.ok(args.includes("-ne"));
+		assert.deepEqual(args.flatMap((arg, i) => arg === "-e" ? [args[i + 1]] : []), [
+			...(role.name === "lead" ? ["/opt/pi-lead"] : []), "/agent/extensions/openai-codex-fast.ts",
+		]);
+		assert.equal(args[args.indexOf("--thinking") + 1], options.thinking);
 		assert.equal(args.includes("--lead"), role.name === "lead");
 		assert.equal(args.includes("-p"), role.name !== "lead");
 		assert.equal(args.includes("--mode"), role.name !== "lead");
@@ -139,6 +143,13 @@ test("prepareRun copies task, freezes config and creates independent workspaces"
 	assert.ok(!first.config.pi.includes("-nc"));
 	assert.match(await readFile(join(first.runDir, "workspace/AGENTS.md"), "utf8"), /Smoke OK/);
 	assert.match(await readFile(join(first.runDir, "agent/role-prompt.md"), "utf8"), /worker agent/);
+	for (const file of ["models.json", "extensions/openai-codex-fast.ts"]) {
+		const original = await readFile(join(ROOT, "config/pi", file), "utf8");
+		assert.equal(await readFile(join(first.runDir, "agent", file), "utf8"), original);
+		await writeFile(join(first.runDir, "agent", file), "modified");
+		assert.equal(await readFile(join(second.runDir, "agent", file), "utf8"), original);
+		assert.equal(await readFile(join(ROOT, "config/pi", file), "utf8"), original);
+	}
 	await writeFile(join(first.runDir, "workspace/greeting.txt"), "modified");
 	assert.equal(await readFile(join(second.runDir, "workspace/greeting.txt"), "utf8"), "Hello from my-bench.\n");
 	assert.equal(await readFile(join(root, "tasks/_smoke/repo/greeting.txt"), "utf8"), "Hello from my-bench.\n");
@@ -154,7 +165,12 @@ test("prepareRun derives container and metadata interactivity from the role", as
 	await copyTree(join(ROOT, "vendor/pi-lead"), join(root, "vendor/pi-lead"));
 	await copyTree(join(ROOT, "tasks/_smoke"), join(root, "tasks/_smoke"));
 	for (const role of ["plain", "lead", "scout", "worker"]) {
-		const { config, meta } = await prepareRun({ ...options, role, dryRun: true }, root);
+		const { runDir, config, meta } = await prepareRun({ ...options, role, dryRun: true }, root);
+		assert.deepEqual(JSON.parse(await readFile(join(runDir, "agent/models.json"), "utf8")), {
+			providers: { "openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 872000 } } } },
+		});
+		assert.equal(await readFile(join(runDir, "agent/extensions/openai-codex-fast.ts"), "utf8"),
+			await readFile(join(ROOT, "config/pi/extensions/openai-codex-fast.ts"), "utf8"));
 		const interactive = role === "lead";
 		assert.equal(config.interactive, interactive);
 		assert.equal(meta.interactive, interactive);
@@ -162,6 +178,24 @@ test("prepareRun derives container and metadata interactivity from the role", as
 		assert.equal(config.pi.includes("-p"), !interactive);
 		assert.equal(config.pi.includes("--mode"), !interactive);
 	}
+});
+
+test("mixed-provider lead shares GPT defaults with Codex subagents", async (t) => {
+	const root = await temp(t);
+	await copyTree(join(ROOT, "vendor/pi-lead"), join(root, "vendor/pi-lead"));
+	await copyTree(join(ROOT, "tasks/_smoke"), join(root, "tasks/_smoke"));
+	const { runDir, config, meta } = await prepareRun({
+		...options, role: "lead", model: "deepseek/deepseek-flash", thinking: "high",
+		workerModel: "openai-codex/gpt-6-astra", workerThinking: "max", dryRun: true,
+	}, root);
+	assert.deepEqual(meta.subagents, {
+		scout: { model: "deepseek/deepseek-flash", thinking: "high" },
+		worker: { model: "openai-codex/gpt-6-astra", thinking: "max" },
+	});
+	assert.ok(dockerArgs(config).includes("PI_CODING_AGENT_DIR=/agent"));
+	assert.ok(config.pi.includes("/agent/extensions/openai-codex-fast.ts"));
+	const models = JSON.parse(await readFile(join(runDir, "agent/models.json"), "utf8"));
+	assert.equal(models.providers["openai-codex"].modelOverrides["gpt-6-astra"].contextWindow, 872000);
 });
 
 test("snapshot hash excludes provenance but detects payload changes", async (t) => {

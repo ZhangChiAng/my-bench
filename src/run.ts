@@ -138,6 +138,8 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	await mkdir(runDir, { recursive: true, mode: 0o700 });
 	for (const name of ["agent", "sessions"]) await mkdir(join(runDir, name), { mode: 0o700 });
 	const baseline = await initializeWorkspace(repo, runDir);
+	// Runner-owned defaults only; never copy the host's pi configuration.
+	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
 	await prepareRole(join(runDir, "agent"), role, options);
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
 	const image = task.image ?? BASE_IMAGE;

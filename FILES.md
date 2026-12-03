@@ -12,18 +12,21 @@
 - `SMOKE.md`：实际构建、四角色冒烟用量、精确产物路径和交互参数验证记录。
 - `images/base/Dockerfile`：构建包含 Node 22、pi 1.7.0、Git、ripgrep、bash 和副本的基础镜像。
 - `images/README.md`：基础镜像构建上下文及后续 FROM 派生工具链镜像的说明。
+- `config/pi/models.json`：固定 `openai-codex/gpt-6-astra` 的 872k 上下文覆盖，每次运行复制到独立 agent 目录。
+- `config/pi/extensions/openai-codex-fast.ts`：为 Codex 请求设置 priority（Fast），不改 thinking；主 agent 显式加载，子 agent 自动发现。
 - `scripts/sync-pi-lead.ts`：按来源 package.json.files 白名单同步，并记录 commit、工作区状态、时间和内容 hash。
 - `src/cli.ts`：解析并校验 run 参数，提供帮助和进程退出码。
 - `src/common.ts`：共享类型/常量、Node 版本检查、安全复制、Git 隔离和命令格式化。
-- `src/roles.ts`：从副本发现角色、解析 frontmatter、生成角色提示词和 lead.json、拼接 pi 参数；lead 固定交互 TUI，plain/scout/worker 固定单次 JSON 模式。
+- `src/roles.ts`：从副本发现角色、解析 frontmatter、生成角色提示词和 lead.json、拼接含 Fast 扩展的 pi 参数；lead 固定交互 TUI，plain/scout/worker 固定单次 JSON 模式。
 - `src/providers.ts`：依据 pi providers.md 维护允许透传的环境变量名。
-- `src/run.ts`：准备独立运行、提交基线、挂载目录、核对镜像、运行 Docker 并记录元数据。
+- `src/run.ts`：准备独立运行和仓库固定的 pi 配置副本、提交基线、挂载目录、核对镜像、运行 Docker 并记录元数据。
 - `src/collect.ts`：用可信 Git 元数据生成完整 diff，解析主会话和子 agent usage 并去重。
 - `tasks/_smoke/task.json`：冒烟题镜像配置，空对象选择基础镜像。
 - `tasks/_smoke/prompt.md`：要求读文件并写小文件，lead 模式先派 scout 再派 worker。
 - `tasks/_smoke/repo/greeting.txt`：冒烟题的输入文本。
 - `tasks/_smoke/repo/AGENTS.md`：题目上下文约束，用于确认没有禁用上下文文件。
-- `tests/core.test.ts`：参数、角色、环境透传、Docker 参数、安全复制和快照的单元测试。
+- `tests/core.test.ts`：参数、角色、环境透传、Docker 参数、GPT 默认配置及隔离、安全复制和快照的单元测试。
+- `tests/pi-config.test.ts`：Fast 请求扩展的 provider 限定、payload 校验及 thinking 保留测试。
 - `tests/collect.test.ts`：usage 统计/去重/异常及新增、删除、二进制、历史变化等 diff 回归测试。
 
 ## 原样复制的 pi-lead 白名单文件

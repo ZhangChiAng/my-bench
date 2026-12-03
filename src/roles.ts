@@ -83,6 +83,8 @@ export async function prepareRole(agentDir: string, role: Role, options: RunOpti
 
 export function piArgs(role: Role, options: RunOptions, prompt: string): string[] {
 	const args = ["-ns", "-np", "-a", "--model", options.model, "--thinking", options.thinking, "--session-dir", "/sessions", ...role.args];
+	// -ne still blocks other extensions; lead's children discover this via /agent/extensions.
+	args.push("-e", "/agent/extensions/openai-codex-fast.ts");
 	if (role.tools) args.push("--tools", role.tools.join(","));
 	if (role.prompt !== undefined) args.push("--append-system-prompt", "/agent/role-prompt.md");
 	if (!role.interactive) args.push("-p", "--mode", "json");
