@@ -20,6 +20,7 @@ export interface RunOptions {
 	scoutThinking?: Thinking;
 	workerThinking?: Thinking;
 	dryRun?: boolean;
+	interactive?: boolean;
 }
 
 export function assertNode22(): void {

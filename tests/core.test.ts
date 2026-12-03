@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { parseCli } from "../src/cli.ts";
 import { copyTree, ROOT, safeSegment, shellCommand, treeHash } from "../src/common.ts";
 import type { RunOptions } from "../src/common.ts";
-import { providerEnvNames } from "../src/providers.ts";
+import { containerEnv, providerEnvNames, rewriteProxyUrl } from "../src/providers.ts";
 import { loadRoles, parseAgent, piArgs, prepareRole } from "../src/roles.ts";
 import { dockerArgs, prepareRun } from "../src/run.ts";
 
@@ -30,11 +30,10 @@ test("CLI validates required arguments, model provider and thinking", () => {
 	assert.equal(parseCli([...argv, "--scout-thinking", "max"])?.scoutThinking, "max");
 });
 
-test("CLI rejects removed interactivity flags", () => {
-	for (const flag of ["--interactive", "--no-interactive"]) {
-		assert.throws(() => parseCli([...argv, flag]), { code: "ERR_PARSE_ARGS_UNKNOWN_OPTION" });
-	}
-	assert.equal(Object.hasOwn(parseCli(argv)!, "interactive"), false);
+test("CLI accepts --interactive but rejects --no-interactive", () => {
+	assert.equal(parseCli([...argv, "--interactive"])?.interactive, true);
+	assert.equal(parseCli(argv)?.interactive, undefined);
+	assert.throws(() => parseCli([...argv, "--no-interactive"]), { code: "ERR_PARSE_ARGS_UNKNOWN_OPTION" });
 });
 
 test("frontmatter supports CSV, quoted inline list and block list", () => {
@@ -92,22 +91,87 @@ test("lead.json uses fallback and independent subagent overrides", async (t) => 
 	} });
 });
 
-test("Docker binds exactly permitted directories/auth and passes only env names", () => {
-	const args = dockerArgs({ runDir: "/repo with space/runs/one", image: "image:tag", pi: ["-ne"], interactive: true, authPath: "/home/me/.pi/agent/auth.json", envNames: ["OPENAI_API_KEY"], name: "bench-test" });
+test("Docker binds exactly permitted directories/auth, masks pi-lead and passes only env names", () => {
+	const args = dockerArgs({ runDir: "/repo with space/runs/one", image: "image:tag", pi: ["-ne"], interactive: true, hidePiLead: true, authPath: "/home/me/.pi/agent/auth.json", envNames: ["OPENAI_API_KEY", "HTTP_PROXY", "https_proxy", "NO_PROXY"], name: "bench-test" });
+	assert.deepEqual(args.slice(args.indexOf("--name"), args.indexOf("--name") + 4), ["--name", "bench-test", "--add-host", "host.docker.internal:host-gateway"]);
 	const mounts = args.flatMap((value, i) => value === "-v" ? [args[i + 1]] : []);
 	assert.equal(mounts.length, 4);
 	assert.deepEqual(mounts.map((mount) => mount.split(":").slice(1).join(":")), ["/workspace:rw", "/agent:rw", "/sessions:rw", "/agent/auth.json:rw"]);
+	assert.deepEqual(args.slice(args.lastIndexOf("-v") + 2, args.indexOf("-e")), ["--tmpfs", "/opt/pi-lead:ro,size=64k"]);
 	assert.ok(args.includes("-it"));
-	assert.ok(args.includes("OPENAI_API_KEY"));
-	assert.ok(!args.some((arg) => arg.startsWith("OPENAI_API_KEY=")));
+	assert.deepEqual(args.flatMap((value, i) => value === "-e" ? [args[i + 1]] : []), ["PI_CODING_AGENT_DIR=/agent", "OPENAI_API_KEY", "HTTP_PROXY", "https_proxy", "NO_PROXY"]);
 	assert.deepEqual(args.slice(-3), ["image:tag", "pi", "-ne"]);
 	const noAuth = dockerArgs({ runDir: "/runs/one", image: "image", pi: [], interactive: false, envNames: [], name: "test" });
 	assert.equal(noAuth.filter((a) => a === "-v").length, 3);
 	assert.ok(!noAuth.includes("-it"));
+	assert.ok(!noAuth.includes("--tmpfs"));
 });
 
-test("environment whitelist excludes unrelated keys and file-based credentials", () => {
-	assert.deepEqual(providerEnvNames({ OPENAI_API_KEY: "secret", GEMINI_API_KEY: "", EVIL_API_KEY: "secret", GOOGLE_APPLICATION_CREDENTIALS: "/host/key" }), ["OPENAI_API_KEY"]);
+test("environment whitelist forwards proxy names but excludes empty, unrelated and file-based variables", () => {
+	const proxyNames = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"];
+	assert.deepEqual(providerEnvNames({
+		OPENAI_API_KEY: "secret", GEMINI_API_KEY: "", EVIL_API_KEY: "secret",
+		GOOGLE_APPLICATION_CREDENTIALS: "/host/key", AWS_PROFILE: "default", AWS_SHARED_CREDENTIALS_FILE: "/host/credentials",
+		...Object.fromEntries(proxyNames.map((name) => [name, "proxy-config"])),
+	}), ["OPENAI_API_KEY", ...proxyNames]);
+	assert.deepEqual(providerEnvNames({ HTTP_PROXY: "", HTTPS_PROXY: undefined, http_proxy: "", NO_PROXY: "", no_proxy: undefined }), []);
+});
+
+test("proxy URLs rewrite loopback hosts while preserving scheme, credentials, port and path", () => {
+	for (const [value, expected] of [
+		["http://127.0.0.1:7897", "http://host.docker.internal:7897"],
+		["http://user:pass@localhost:7897/p", "http://user:pass@host.docker.internal:7897/p"],
+		["http://[::1]:7897", "http://host.docker.internal:7897"],
+		["socks5://[::1]:1080", "socks5://host.docker.internal:1080"],
+		["127.0.0.1:7897", "host.docker.internal:7897"],
+		["localhost:7897", "host.docker.internal:7897"],
+		["[::1]:7897", "host.docker.internal:7897"],
+		["LOCALHOST:7897", "host.docker.internal:7897"],
+		["HTTP://LOCALHOST:80", "HTTP://host.docker.internal:80"],
+		["https://u%40ser:p%3Ass@LOCALHOST:443/p?q=localhost#part", "https://u%40ser:p%3Ass@host.docker.internal:443/p?q=localhost#part"],
+		["http://localhost/p", "http://host.docker.internal/p"],
+	]) {
+		assert.equal(rewriteProxyUrl(value), expected, value);
+	}
+});
+
+test("proxy rewriting leaves non-loopback authorities and other URL parts untouched", () => {
+	for (const value of [
+		"http://proxy.example.com:8080", "proxy.example.com:8080", "http://localhost.example.com:7897",
+		"http://127.0.0.10:7897", "http://[::2]:7897", "http://proxy.example.com/localhost?q=127.0.0.1",
+		"http://localhost:7897@proxy.example.com:8080/p", "http://127.0.0.1@proxy.example.com:8080", "",
+	]) {
+		assert.equal(rewriteProxyUrl(value), value);
+	}
+});
+
+test("containerEnv copies the environment and rewrites only proxy URLs, not NO_PROXY", () => {
+	const env = Object.freeze({
+		HTTP_PROXY: "http://127.0.0.1:7897",
+		HTTPS_PROXY: "http://user:pass@localhost:7897/p",
+		ALL_PROXY: "http://[::1]:7897",
+		http_proxy: "127.0.0.1:7897",
+		https_proxy: "localhost:7897",
+		all_proxy: "[::1]:7897",
+		NO_PROXY: "localhost,127.0.0.1,[::1]",
+		no_proxy: "localhost",
+		OPENAI_API_KEY: "secret",
+		OTHER_URL: "http://localhost:7897",
+	});
+	const result = containerEnv(env);
+	assert.notEqual(result, env);
+	assert.deepEqual(result, {
+		...env,
+		HTTP_PROXY: "http://host.docker.internal:7897",
+		HTTPS_PROXY: "http://user:pass@host.docker.internal:7897/p",
+		ALL_PROXY: "http://host.docker.internal:7897",
+		http_proxy: "host.docker.internal:7897",
+		https_proxy: "host.docker.internal:7897",
+		all_proxy: "host.docker.internal:7897",
+	});
+	const unchanged = { HTTP_PROXY: "", HTTPS_PROXY: undefined, ALL_PROXY: "http://proxy.example.com:8080" };
+	assert.deepEqual(containerEnv(unchanged), unchanged);
+	assert.deepEqual(containerEnv({}), {});
 });
 
 test("command quoting and safe run directory segments", () => {
@@ -136,6 +200,8 @@ test("prepareRun copies task, freezes config and creates independent workspaces"
 	const first = await prepareRun({ ...options, role: "worker", dryRun: true }, root);
 	const second = await prepareRun({ ...options, role: "worker", dryRun: true }, root);
 	assert.notEqual(first.runDir, second.runDir);
+	assert.match(basename(first.runDir), /^_smoke_model_off_worker_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}\+0800_[0-9a-f]{8}$/);
+	assert.equal(first.meta.model, "provider/model");
 	assert.equal(first.config.image, "custom/image:local");
 	assert.equal(first.meta.status, "dry-run");
 	assert.equal(first.meta.exitCode, null);
@@ -160,7 +226,7 @@ test("prepareRun copies task, freezes config and creates independent workspaces"
 	await assert.rejects(prepareRun(options, root), /不符/);
 });
 
-test("prepareRun derives container and metadata interactivity from the role", async (t) => {
+test("prepareRun derives default interactivity and pi-lead visibility from the role", async (t) => {
 	const root = await temp(t);
 	await copyTree(join(ROOT, "vendor/pi-lead"), join(root, "vendor/pi-lead"));
 	await copyTree(join(ROOT, "tasks/_smoke"), join(root, "tasks/_smoke"));
@@ -174,9 +240,30 @@ test("prepareRun derives container and metadata interactivity from the role", as
 		const interactive = role === "lead";
 		assert.equal(config.interactive, interactive);
 		assert.equal(meta.interactive, interactive);
-		assert.equal(dockerArgs(config).includes("-it"), interactive);
+		const args = dockerArgs(config);
+		assert.equal(args.includes("-it"), interactive);
 		assert.equal(config.pi.includes("-p"), !interactive);
 		assert.equal(config.pi.includes("--mode"), !interactive);
+		assert.equal(config.hidePiLead, role !== "lead");
+		assert.equal(args.includes("--tmpfs"), role !== "lead");
+		if (config.hidePiLead) assert.equal(args[args.indexOf("--tmpfs") + 1], "/opt/pi-lead:ro,size=64k");
+	}
+});
+
+test("prepareRun allows interactive plain but rejects scout/worker interactivity", async (t) => {
+	const root = await temp(t);
+	await copyTree(join(ROOT, "vendor/pi-lead"), join(root, "vendor/pi-lead"));
+	await copyTree(join(ROOT, "tasks/_smoke"), join(root, "tasks/_smoke"));
+	const { config, meta } = await prepareRun({ ...parseCli([...argv, "--interactive"])!, dryRun: true }, root);
+	assert.equal(config.interactive, true);
+	assert.equal(meta.interactive, true);
+	assert.ok(dockerArgs(config).includes("-it"));
+	assert.ok(!config.pi.includes("-p"));
+	assert.ok(!config.pi.includes("--mode"));
+	assert.equal(config.hidePiLead, true);
+	assert.ok(dockerArgs(config).includes("/opt/pi-lead:ro,size=64k"));
+	for (const role of ["scout", "worker"]) {
+		await assert.rejects(prepareRun({ ...options, role, interactive: true, dryRun: true }, root), /仅支持单次模式/);
 	}
 });
 

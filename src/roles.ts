@@ -87,7 +87,8 @@ export function piArgs(role: Role, options: RunOptions, prompt: string): string[
 	args.push("-e", "/agent/extensions/openai-codex-fast.ts");
 	if (role.tools) args.push("--tools", role.tools.join(","));
 	if (role.prompt !== undefined) args.push("--append-system-prompt", "/agent/role-prompt.md");
-	if (!role.interactive) args.push("-p", "--mode", "json");
+	const interactive = Boolean(options.interactive || role.interactive);
+	if (!interactive) args.push("-p", "--mode", "json");
 	args.push("--", prompt);
 	return args;
 }

@@ -54,25 +54,25 @@ tasks/my-task/
 ```bash
 node src/cli.ts run --task <id> --role <role> \
 	--model <provider/id> --thinking <level> \
-	[--dry-run] \
+	[--dry-run] [--interactive] \
 	[--scout-model <provider/id>] [--worker-model <provider/id>] \
 	[--scout-thinking <level>] [--worker-thinking <level>]
 ```
 
 thinking：`off | minimal | low | medium | high | xhigh | max`。pi 会根据模型能力调整实际级别；命令的请求值记录在 meta，实际值在原始会话及 `usage.actualModels`。请使用完整且准确的模型 ID，避免 pi 的模糊匹配影响比较。
 
-运行模式由角色决定，不能通过命令行覆盖：`lead` 固定使用交互 TUI，需要真实终端；`plain`、`scout`、`worker` 固定使用单次 JSON 模式。
+`lead` 固定使用交互 TUI；`plain` 默认使用单次 JSON，可加 `--interactive` 进入交互 TUI；`scout`、`worker` 固定使用单次 JSON，不能使用 `--interactive`。交互模式需要真实终端；不支持 `--no-interactive`。
 
 | 角色 | 提示词/工具来源 | 模式 |
 |---|---|---|
-| `plain` | 普通 pi，无追加角色提示词和工具限制；仅加载下述 Fast 请求扩展 | 单次 JSON |
-| `scout` | 副本 `agents/scout.md` 正文和 frontmatter tools | 单次 JSON |
-| `worker` | 副本 `agents/worker.md`；当前没有 tools 字段，保留 pi 默认工具 | 单次 JSON |
-| `lead` | 显式加载 `/opt/pi-lead --lead`；由副本提供 lead 提示词和真实 subagent 工具 | 交互 TUI |
+| `plain` | 普通 pi，无追加角色提示词和工具限制；仅加载下述 Fast 请求扩展 | 默认单次 JSON；`--interactive` 切换为交互 TUI |
+| `scout` | 副本 `agents/scout.md` 正文和 frontmatter tools | 固定单次 JSON |
+| `worker` | 副本 `agents/worker.md`；当前没有 tools 字段，保留 pi 默认工具 | 固定单次 JSON |
+| `lead` | 显式加载 `/opt/pi-lead --lead`；由副本提供 lead 提示词和真实 subagent 工具 | 固定交互 TUI |
 
 所有顶层角色带 `-ns -np -a --model ... --thinking ... --session-dir /sessions` 和 `-ne`，**不带 `-nc`**。统一显式加载 `-e /agent/extensions/openai-codex-fast.ts`，仅调整 Codex 的服务档位，不追加提示词、工具或修改 thinking；其他自动发现的扩展仍禁用。lead 另带 `-e /opt/pi-lead --lead`。standalone 角色的追加提示词去掉 frontmatter 后写入 `agent/role-prompt.md`。
 
-角色不是固定枚举：`agents/*.md` 按 frontmatter 的 name 自动注册为独立角色；模式定义在 `src/roles.ts` 的数据表中。当前解析器覆盖副本使用的简单 frontmatter，以及 tools 的 CSV、内联列表、缩进列表；不是通用 YAML 解析器，不支持的 tools 格式会明确报错。没有 tools 或空 tools 与上游一样表示 pi 默认工具。
+角色不是固定枚举：`agents/*.md` 按 frontmatter 的 name 自动注册为独立角色；默认模式定义在 `src/roles.ts` 的数据表中。当前解析器覆盖副本使用的简单 frontmatter，以及 tools 的 CSV、内联列表、缩进列表；不是通用 YAML 解析器，不支持的 tools 格式会明确报错。没有 tools 或空 tools 与上游一样表示 pi 默认工具。
 
 当前副本没有 `agents/lead.md`，因此 `lead` 是真实 pi-lead 联合测试，不凭空编造独立 lead 提示词。若以后需要独立 lead 基线，可以在源包增加一个不同 name 的 agent 定义，再手动同步。
 
@@ -80,6 +80,9 @@ thinking：`off | minimal | low | medium | high | xhigh | max`。pi 会根据模
 # 独立侦察 / 实现
 node src/cli.ts run --task _smoke --role scout --model deepseek/deepseek-flash --thinking low
 node src/cli.ts run --task _smoke --role worker --model deepseek/deepseek-flash --thinking off
+
+# plain 可选交互 TUI；需要真实终端
+node src/cli.ts run --task _smoke --role plain --model deepseek/deepseek-flash --thinking off --interactive
 
 # lead 固定打开交互 TUI；需要真实终端
 node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking high
@@ -94,7 +97,7 @@ node src/cli.ts run --task _smoke --role lead \
 node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking off --dry-run
 ```
 
-`--dry-run` 仍会创建一个 runs 目录，meta 状态为 `dry-run`，不要求终端。`lead` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端；退出 pi 后才收集产物。`plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
+`--dry-run` 仍会创建一个 runs 目录，meta 状态为 `dry-run`，不要求终端。`lead` 和带 `--interactive` 的 `plain` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端；退出 pi 后才收集产物。默认 `plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
 
 启动失败、模型错误或中断时尽量保留并收集已有产物。`meta.exitCode` 保留真实 Docker/pi 退出码；未启动则为 null。若 pi 返回 0 但会话显示模型/子 agent 失败或收集不完整，CLI 仍返回 1，见 meta.errors。这不是质量评分；产物正确与否完全由人判断。
 
@@ -111,14 +114,24 @@ node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --
 
 ## 凭证与隔离边界
 
-实际 agent 容器只挂载：
+实际 agent 容器只挂载以下宿主机路径：
 
 1. 本次 `workspace/` → `/workspace`，读写；
 2. 本次全新 `agent/` → `/agent`，读写；
 3. 本次 `sessions/` → `/sessions`，读写；
 4. 若存在，**单文件** `~/.pi/agent/auth.json` → `/agent/auth.json`，读写。
 
-设置 `PI_CODING_AGENT_DIR=/agent`，不挂载宿主机 home、`~/.pi` 目录、pi 安装目录、其他仓库或 Docker socket。auth 不存在就跳过，不会在宿主机创建它；程序不解析/复制/手工改写 auth，只让容器内 pi 通过挂载读取及刷新。API key 和相关 provider 配置只透传宿主机已设置的白名单变量，使用 `-e NAME`，日志和 command.json 中不包含变量值。完整清单见 `src/providers.ts`，来源是 pi 1.7.0 的 providers.md。
+非 `lead` 容器另用 `--tmpfs /opt/pi-lead:ro,size=64k` 将 `/opt/pi-lead` 遮盖为只读空 tmpfs，隐藏镜像内的 pi-lead 副本；`lead` 保留该目录用于加载扩展。
+
+设置 `PI_CODING_AGENT_DIR=/agent`，不挂载宿主机 home、`~/.pi` 目录、pi 安装目录、其他仓库或 Docker socket。auth 不存在就跳过，不会在宿主机创建它；程序不解析/复制/手工改写 auth，只让容器内 pi 通过挂载读取及刷新。API key、相关 provider 配置以及代理变量（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及其小写形式）只透传宿主机已设置且非空的白名单变量，使用 `-e NAME`，运行器日志、`command.json` 和 `meta.json` 中不包含变量值。完整清单见 `src/providers.ts`，其中 provider 配置来源是 pi 1.7.0 的 providers.md。
+
+容器启动参数包含 `--add-host host.docker.internal:host-gateway`。启动时，代理 URL（也支持不带 scheme 的 `host:port`）中的回环主机 `127.0.0.1`/`localhost`/`[::1]` 会自动改写为 `host.docker.internal`，保留认证信息、端口和路径；`NO_PROXY`/`no_proxy` 原样透传，不做改写。宿主机环境变量本身不会被修改。
+
+当前终端执行一次以下命令，后续运行无需重复添加代理前缀（端口按实际代理配置填写）：
+
+```bash
+export HTTP_PROXY=http://127.0.0.1:7897 HTTPS_PROXY=http://127.0.0.1:7897
+```
 
 **不要并发运行**，尤其不要让多个容器或宿主机 pi 同时刷新同一个 OAuth 凭证。运行器用 `runs/.run.lock` 阻止同仓库的并发运行，但无法协调其他仓库或宿主机 pi。被 SIGKILL/机器重启中断后，先确认没有残留 `my-bench-*` 容器和运行进程，再删除旧锁。
 
@@ -155,7 +168,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 
 ## 产物
 
-每次运行目录名包含 UTC 时间、任务、角色、安全化后的模型、thinking 和随机短 ID：
+每次运行目录格式为 `runs/<task>_<model>_<thinking>_<role>_<timestamp>_<shortId>/`；其中 `<model>` 是去掉 `<provider>/` 前缀后再安全化的模型 ID，`<shortId>` 是随机 8 位短 ID。时间戳使用北京时间（UTC+8），格式为 `2026-12-04T09-30-00-000+0800`，不受宿主机时区影响；`meta.json` 内的时间字段仍使用 UTC ISO 格式：
 
 | 路径 | 内容 |
 |---|---|

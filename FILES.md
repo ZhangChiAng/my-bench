@@ -17,7 +17,7 @@
 - `scripts/sync-pi-lead.ts`：按来源 package.json.files 白名单同步，并记录 commit、工作区状态、时间和内容 hash。
 - `src/cli.ts`：解析并校验 run 参数，提供帮助和进程退出码。
 - `src/common.ts`：共享类型/常量、Node 版本检查、安全复制、Git 隔离和命令格式化。
-- `src/roles.ts`：从副本发现角色、解析 frontmatter、生成角色提示词和 lead.json、拼接含 Fast 扩展的 pi 参数；lead 固定交互 TUI，plain/scout/worker 固定单次 JSON 模式。
+- `src/roles.ts`：从副本发现角色、解析 frontmatter、生成角色提示词和 lead.json、拼接含 Fast 扩展的 pi 参数；lead 固定交互 TUI，plain 可选交互，scout/worker 固定单次 JSON 模式。
 - `src/providers.ts`：依据 pi providers.md 维护允许透传的环境变量名。
 - `src/run.ts`：准备独立运行和仓库固定的 pi 配置副本、提交基线、挂载目录、核对镜像、运行 Docker 并记录元数据。
 - `src/collect.ts`：用可信 Git 元数据生成完整 diff，解析主会话和子 agent usage 并去重。

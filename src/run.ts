@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
 import type { RunOptions } from "./common.ts";
 import { collect } from "./collect.ts";
-import { providerEnvNames } from "./providers.ts";
+import { containerEnv, providerEnvNames } from "./providers.ts";
 import { loadRoles, piArgs, prepareRole } from "./roles.ts";
 
 export interface ContainerConfig {
@@ -14,13 +14,14 @@ export interface ContainerConfig {
 	image: string;
 	pi: string[];
 	interactive: boolean;
+	hidePiLead?: boolean;
 	authPath?: string;
 	envNames: string[];
 	name: string;
 }
 
 export function dockerArgs(config: ContainerConfig): string[] {
-	const args = ["run", "--rm", "--init", "--name", config.name];
+	const args = ["run", "--rm", "--init", "--name", config.name, "--add-host", "host.docker.internal:host-gateway"];
 	if (config.interactive) args.push("-it");
 	for (const [host, container] of [["workspace", "workspace"], ["agent", "agent"], ["sessions", "sessions"]]) {
 		const source = join(config.runDir, host);
@@ -31,6 +32,7 @@ export function dockerArgs(config: ContainerConfig): string[] {
 		if (config.authPath.includes(":")) throw new Error("auth.json 路径不能包含冒号");
 		args.push("-v", `${config.authPath}:/agent/auth.json:rw`);
 	}
+	if (config.hidePiLead) args.push("--tmpfs", "/opt/pi-lead:ro,size=64k");
 	args.push("-e", "PI_CODING_AGENT_DIR=/agent");
 	for (const name of config.envNames) args.push("-e", name);
 	args.push(config.image, "pi", ...config.pi);
@@ -96,7 +98,7 @@ async function executeDocker(args: string[], interactive: boolean, runDir: strin
 	process.on("SIGTERM", onTerminate);
 	try {
 		return await new Promise<{ exitCode: number; signal: string | null }>((resolve, reject) => {
-			const child = spawn("docker", args, { stdio: interactive ? "inherit" : ["ignore", stdout!.fd, stderr!.fd] });
+			const child = spawn("docker", args, { stdio: interactive ? "inherit" : ["ignore", stdout!.fd, stderr!.fd], env: containerEnv(process.env) });
 			child.on("error", reject);
 			child.on("close", (code, signal) => resolve({ exitCode: code ?? (receivedSignal === "SIGINT" ? 130 : 1), signal: receivedSignal ?? signal }));
 		});
@@ -131,9 +133,15 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	if (await treeHash(vendorDir) !== vendor.sha256) throw new Error("vendor/pi-lead 内容与 VENDOR.json 不符，请通过同步脚本更新");
 	const role = (await loadRoles(vendorDir)).get(options.role);
 	if (!role) throw new Error(`未知角色：${options.role}`);
+	if (options.interactive && !role.interactive && role.name !== "plain") throw new Error(`${role.name} 角色仅支持单次模式，不能使用 --interactive`);
 	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
-	const interactive = role.interactive;
-	const id = `${new Date().toISOString().replace(/[:.]/g, "-")}_${safeSegment(options.task)}_${safeSegment(options.role)}_${safeSegment(options.model)}_${options.thinking}_${randomUUID().slice(0, 8)}`;
+	const interactive = Boolean(options.interactive || role.interactive);
+	const hidePiLead = !role.subagents;
+	// 北京时间固定为 UTC+8，不依赖宿主机时区；目录名保留时区偏移。
+	const timestamp = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()
+		.replace(/[:.]/g, "-").replace(/Z$/, "+0800");
+	const modelName = options.model.slice(options.model.indexOf("/") + 1);
+	const id = `${safeSegment(options.task)}_${safeSegment(modelName)}_${options.thinking}_${safeSegment(options.role)}_${timestamp}_${randomUUID().slice(0, 8)}`;
 	const runDir = join(root, "runs", id);
 	await mkdir(runDir, { recursive: true, mode: 0o700 });
 	for (const name of ["agent", "sessions"]) await mkdir(join(runDir, name), { mode: 0o700 });
@@ -144,7 +152,7 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
 	const image = task.image ?? BASE_IMAGE;
 	const config: ContainerConfig = {
-		runDir, image, interactive, pi: piArgs(role, options, prompt),
+		runDir, image, interactive, hidePiLead, pi: piArgs(role, options, prompt),
 		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
 	};
 	const meta = {
@@ -160,7 +168,7 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 }
 
 export async function run(options: RunOptions): Promise<number> {
-	if (!options.dryRun && options.role === "lead" && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error("lead 角色需要交互式终端；请在终端中运行");
+	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
 	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
 	const lockPath = join(ROOT, "runs/.run.lock");
 	let locked = false;

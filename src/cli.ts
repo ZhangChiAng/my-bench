@@ -6,12 +6,13 @@ import { run } from "./run.ts";
 
 const HELP = `用法：
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
-    [--dry-run]
+    [--dry-run] [--interactive]
     [--scout-model <provider/id> --worker-model <provider/id>]
     [--scout-thinking <level> --worker-thinking <level>]
 
 角色：plain、lead，以及 vendor/pi-lead/agents/*.md（目前 scout、worker）。
-lead 固定交互 TUI 模式，其他角色固定单次 JSON 模式；--dry-run 只准备产物并打印 Docker 命令。
+lead 固定交互 TUI；plain 默认单次 JSON，可用 --interactive 进入交互 TUI；scout/worker 固定单次 JSON。
+交互模式需要真实终端；--dry-run 只准备产物并打印 Docker 命令。
 thinking: ${THINKING_LEVELS.join(" | ")}
 `;
 
@@ -32,7 +33,7 @@ export function parseCli(argv: string[]): RunOptions | undefined {
 		args: argv, allowPositionals: true, strict: true,
 		options: {
 			task: { type: "string" }, role: { type: "string" }, model: { type: "string" }, thinking: { type: "string" },
-			"dry-run": { type: "boolean" },
+			"dry-run": { type: "boolean" }, interactive: { type: "boolean" },
 			"scout-model": { type: "string" }, "worker-model": { type: "string" },
 			"scout-thinking": { type: "string" }, "worker-thinking": { type: "string" },
 			help: { type: "boolean", short: "h" },
@@ -45,7 +46,7 @@ export function parseCli(argv: string[]): RunOptions | undefined {
 		task: values.task, role: values.role, model: model(values.model, true)!, thinking: thinking(values.thinking, true)!,
 		scoutModel: model(values["scout-model"]), workerModel: model(values["worker-model"]),
 		scoutThinking: thinking(values["scout-thinking"]), workerThinking: thinking(values["worker-thinking"]),
-		dryRun: values["dry-run"],
+		dryRun: values["dry-run"], interactive: values.interactive,
 	};
 }
 

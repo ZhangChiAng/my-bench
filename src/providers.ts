@@ -1,3 +1,6 @@
+export const PROXY_URL_ENV = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] as const;
+export const PROXY_ENV = [...PROXY_URL_ENV, "NO_PROXY", "no_proxy"] as const;
+
 // pi 1.7.0 docs/providers.md. Only names go into argv/metadata; never credential values.
 // File/profile based credentials are intentionally excluded: no extra host mounts.
 export const PROVIDER_ENV = [
@@ -17,8 +20,26 @@ export const PROVIDER_ENV = [
 	"AWS_REGION", "AWS_DEFAULT_REGION",
 	"CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID",
 	"GOOGLE_CLOUD_API_KEY", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+	...PROXY_ENV,
 ] as const;
 
 export function providerEnvNames(env: NodeJS.ProcessEnv = process.env): string[] {
 	return PROVIDER_ENV.filter((name) => Boolean(env[name]));
+}
+
+export function rewriteProxyUrl(value: string): string {
+	// Match the full authority so credentials/path text stays intact, without URL normalization.
+	return value.replace(
+		/^((?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/?#]*@)?)(?:127\.0\.0\.1|localhost|\[::1\])(:\d+)?(?=[/?#]|$)/i,
+		"$1host.docker.internal$2",
+	);
+}
+
+export function containerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const result = { ...env };
+	for (const name of PROXY_URL_ENV) {
+		const value = env[name];
+		if (value) result[name] = rewriteProxyUrl(value);
+	}
+	return result;
 }
