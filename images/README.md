@@ -5,14 +5,14 @@
 从 **my-bench 仓库根目录** 构建，不能把 `images/base/` 当构建上下文，因为需要复制 `vendor/`：
 
 ```bash
-docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
+docker build -t my-bench/base:pi-1.10.0 -f images/base/Dockerfile .
 ```
 
-基础镜像为 `node:22-bookworm-slim`，安装 git、ripgrep、bash、ca-certificates，以及固定的 `@earendil-works/pi-coding-agent@1.7.0`。pi-lead 副本在 `/opt/pi-lead`，默认 root 用户、工作目录 `/workspace`。不运行 `pi install`，也不复制宿主机的 pi 配置。
+基础镜像为 `node:22-bookworm-slim`，安装 git、ripgrep、bash、ca-certificates，以及固定的 `@earendil-works/pi-coding-agent@1.10.0`。pi-lead 副本在 `/opt/pi-lead`，默认 root 用户、工作目录 `/workspace`。不运行 `pi install`，也不复制宿主机的 pi 配置。
 
-`.dockerignore` 只允许基础 Dockerfile 和 vendor 副本进入基础镜像上下文；任务、runs、凭证、Git 历史和宿主机工具都不进入镜像。pi 的扩展加载器能够解析 `/opt/pi-lead` 的 peerDependencies，已用真实 subagent 冒烟验证。
+`.dockerignore` 只允许基础 Dockerfile 和 vendor 副本进入基础镜像上下文；任务、runs、凭证、Git 历史和宿主机工具都不进入镜像。旧版镜像曾通过[真实 subagent 冒烟测试](../SMOKE.md)，验证了 pi 扩展加载器能够解析 `/opt/pi-lead` 的 peerDependencies。
 
-运行器会检查镜像内的 pi 版本和 pi-lead 内容快照标识，随后用解析出的 image ID 启动，避免标签在检查后移动。同步副本后必须重建基础镜像及依赖它的题源镜像。
+运行器会检查镜像内的 pi 版本和 pi-lead 内容快照标识，随后用解析出的 image ID 启动，避免标签在检查后移动。升级 pi 或同步 pi-lead 副本后必须重建基础镜像及依赖它的题源镜像。
 
 运行模式由角色固定：`lead` 使用交互 TUI（`docker run -it`），需要真实终端；`plain`、`scout`、`worker` 使用单次 JSON 模式（`-p --mode json`）。
 
@@ -21,7 +21,7 @@ docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
 例如在 `images/my-repo/Dockerfile` 中添加 Python 工具链：
 
 ```dockerfile
-FROM my-bench/base:pi-1.7.0
+FROM my-bench/base:pi-1.10.0
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends python3 python3-venv \
 	&& rm -rf /var/lib/apt/lists/*

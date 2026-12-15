@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { parseCli } from "../src/cli.ts";
-import { copyTree, ROOT, safeSegment, shellCommand, treeHash } from "../src/common.ts";
+import { BASE_IMAGE, copyTree, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "../src/common.ts";
 import type { RunOptions } from "../src/common.ts";
 import { containerEnv, providerEnvNames, rewriteProxyUrl } from "../src/providers.ts";
 import { loadRoles, parseAgent, piArgs, prepareRole } from "../src/roles.ts";
@@ -19,6 +19,13 @@ async function temp(t: TestContext): Promise<string> {
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	return dir;
 }
+
+test("base image tag and Dockerfile pin match the runner's Pi version", async () => {
+	const dockerfile = await readFile(join(ROOT, "images/base/Dockerfile"), "utf8");
+	const installedVersion = dockerfile.match(/^RUN .*@earendil-works\/pi-coding-agent@(\S+)/m)?.[1];
+	assert.equal(installedVersion, PI_VERSION);
+	assert.equal(BASE_IMAGE, `my-bench/base:pi-${PI_VERSION}`);
+});
 
 test("CLI validates required arguments, model provider and thinking", () => {
 	assert.equal(parseCli(argv)?.thinking, "off");
@@ -232,6 +239,9 @@ test("prepareRun derives default interactivity and pi-lead visibility from the r
 	await copyTree(join(ROOT, "tasks/_smoke"), join(root, "tasks/_smoke"));
 	for (const role of ["plain", "lead", "scout", "worker"]) {
 		const { runDir, config, meta } = await prepareRun({ ...options, role, dryRun: true }, root);
+		assert.equal(config.image, BASE_IMAGE);
+		assert.equal(meta.image, BASE_IMAGE);
+		assert.equal(meta.piVersion, PI_VERSION);
 		assert.deepEqual(JSON.parse(await readFile(join(runDir, "agent/models.json"), "utf8")), {
 			providers: { "openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 872000 } } } },
 		});

@@ -5,8 +5,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-export const PI_VERSION = "1.7.0";
-export const BASE_IMAGE = "my-bench/base:pi-1.7.0";
+export const PI_VERSION = "1.10.0";
+export const BASE_IMAGE = `my-bench/base:pi-${PI_VERSION}`;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type Thinking = typeof THINKING_LEVELS[number];
 

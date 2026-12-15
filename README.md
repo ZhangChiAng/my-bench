@@ -12,7 +12,7 @@
 cd ~/Dev/my-bench
 node --version                 # 应为 v22.x
 docker info
-docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
+docker build -t my-bench/base:pi-1.10.0 -f images/base/Dockerfile .
 node --test tests/*.test.ts
 
 node src/cli.ts run --task _smoke --role plain \
@@ -45,7 +45,7 @@ tasks/my-task/
 └── repo/            初始代码；可以是空目录
 ```
 
-`task.json` 必须存在，但 `image` 可省略，默认 `my-bench/base:pi-1.7.0`。任务 ID 必须是单个目录名，不能穿越路径。空 `repo/` 克隆后需手动 `mkdir`（Git 不记录空目录）。
+`task.json` 必须存在，但 `image` 可省略，默认 `my-bench/base:pi-1.10.0`。任务 ID 必须是单个目录名，不能穿越路径。空 `repo/` 克隆后需手动 `mkdir`（Git 不记录空目录）。
 
 运行时复制 `repo/`，排除任何层级的 `.git`，不改变题目原件；拒绝特殊文件、绝对符号链接和指向目录外的链接。workspace 在宿主机以固定 `my-bench <bench@localhost>` 创建初始提交，空仓库也能初始化。题目内 `AGENTS.md` 会保留并交给 pi 读取。
 
@@ -123,7 +123,7 @@ node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --
 
 非 `lead` 容器另用 `--tmpfs /opt/pi-lead:ro,size=64k` 将 `/opt/pi-lead` 遮盖为只读空 tmpfs，隐藏镜像内的 pi-lead 副本；`lead` 保留该目录用于加载扩展。
 
-设置 `PI_CODING_AGENT_DIR=/agent`，不挂载宿主机 home、`~/.pi` 目录、pi 安装目录、其他仓库或 Docker socket。auth 不存在就跳过，不会在宿主机创建它；程序不解析/复制/手工改写 auth，只让容器内 pi 通过挂载读取及刷新。API key、相关 provider 配置以及代理变量（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及其小写形式）只透传宿主机已设置且非空的白名单变量，使用 `-e NAME`，运行器日志、`command.json` 和 `meta.json` 中不包含变量值。完整清单见 `src/providers.ts`，其中 provider 配置来源是 pi 1.7.0 的 providers.md。
+设置 `PI_CODING_AGENT_DIR=/agent`，不挂载宿主机 home、`~/.pi` 目录、pi 安装目录、其他仓库或 Docker socket。auth 不存在就跳过，不会在宿主机创建它；程序不解析/复制/手工改写 auth，只让容器内 pi 通过挂载读取及刷新。API key、相关 provider 配置以及代理变量（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及其小写形式）只透传宿主机已设置且非空的白名单变量，使用 `-e NAME`，运行器日志、`command.json` 和 `meta.json` 中不包含变量值。完整清单见 `src/providers.ts`。provider 白名单最初依据 pi 1.7.0 的 `providers.md` 整理，不随镜像升级自动更新。
 
 容器启动参数包含 `--add-host host.docker.internal:host-gateway`。启动时，代理 URL（也支持不带 scheme 的 `host:port`）中的回环主机 `127.0.0.1`/`localhost`/`[::1]` 会自动改写为 `host.docker.internal`，保留认证信息、端口和路径；`NO_PROXY`/`no_proxy` 原样透传，不做改写。宿主机环境变量本身不会被修改。
 
@@ -149,14 +149,14 @@ scout 的 tools 包含 bash，因此“只读侦察”是角色约定，**不是
 
 ## 固定与同步 pi-lead
 
-pi 固定在镜像中：`@earendil-works/pi-coding-agent@1.7.0`。运行器不调用宿主机 pi。
+镜像固定安装 `@earendil-works/pi-coding-agent@1.10.0`。运行器不调用宿主机 pi。
 
 ```bash
 node scripts/sync-pi-lead.ts                    # 默认 ~/Dev/pi-lead
 # 或 node scripts/sync-pi-lead.ts /path/to/pi-lead
 
 git diff -- vendor/pi-lead
-docker build -t my-bench/base:pi-1.7.0 -f images/base/Dockerfile .
+docker build -t my-bench/base:pi-1.10.0 -f images/base/Dockerfile .
 # 若有题源镜像，也重建它们
 node --test tests/*.test.ts
 git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"

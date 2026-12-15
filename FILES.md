@@ -10,7 +10,7 @@
 - `README.md`：中文使用指南、隔离边界、产物统计口径和已知限制。
 - `FILES.md`：逐文件清单。
 - `SMOKE.md`：实际构建、四角色冒烟用量、精确产物路径和交互参数验证记录。
-- `images/base/Dockerfile`：构建包含 Node 22、pi 1.7.0、Git、ripgrep、bash 和副本的基础镜像。
+- `images/base/Dockerfile`：构建包含 Node 22、pi 1.10.0、Git、ripgrep、bash 和副本的基础镜像。
 - `images/README.md`：基础镜像构建上下文及后续 FROM 派生工具链镜像的说明。
 - `config/pi/models.json`：固定 `openai-codex/gpt-6-astra` 的 872k 上下文覆盖，每次运行复制到独立 agent 目录。
 - `config/pi/extensions/openai-codex-fast.ts`：为 Codex 请求设置 priority（Fast），不改 thinking；主 agent 显式加载，子 agent 自动发现。
