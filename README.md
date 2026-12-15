@@ -29,25 +29,53 @@ config/pi/           仓库固定的容器 pi 默认配置和请求扩展
 scripts/             手动同步 pi-lead 的脚本
 vendor/pi-lead/      从指定 commit 的工作区白名单复制的固定副本
 images/base/         基础镜像 Dockerfile；上下文是仓库根目录
-tasks/<id>/          prompt.md + task.json + repo/
+tasks/<id>/          prompt.md + task.json，小型题目可附带 repo/
+.cache/sources/      按仓库和提交缓存的 Git 题源，不进 Git
 runs/<run-id>/       每次运行的全部产物，不进 Git
 tests/               无网络、无模型调用的 Node 原生测试
 ```
 
 逐文件说明见 [FILES.md](FILES.md)，真实冒烟结果见 [SMOKE.md](SMOKE.md)，派生镜像说明见 [images/README.md](images/README.md)。
 
-## 任务的最小格式
+## 添加题目
 
 ```text
 tasks/my-task/
 ├── prompt.md        首条用户消息，交互和单次模式都会发送
-├── task.json        {} 或 { "image": "my-bench/my-repo:local" }
-└── repo/            初始代码；可以是空目录
+└── task.json        题源和镜像设置
 ```
 
-`task.json` 必须存在，但 `image` 可省略，默认 `my-bench/base:pi-1.10.0`。任务 ID 必须是单个目录名，不能穿越路径。空 `repo/` 克隆后需手动 `mkdir`（Git 不记录空目录）。
+任务 ID 必须是单个目录名。每题都要有非空的 `prompt.md` 和 `task.json`。`image` 可省略，默认 `my-bench/base:pi-1.10.0`。
 
-运行时复制 `repo/`，排除任何层级的 `.git`，不改变题目原件；拒绝特殊文件、绝对符号链接和指向目录外的链接。workspace 在宿主机以固定 `my-bench <bench@localhost>` 创建初始提交，空仓库也能初始化。题目内 `AGENTS.md` 会保留并交给 pi 读取。
+| 初始工作区 | `task.json` 的写法 | 示例 |
+|---|---|---|
+| 取自独立 GitHub 仓库 | `repo` 填写仓库、提交和子目录，格式见下文 | — |
+| 空仓库 | `{ "repo": null }`，无需创建空目录 | — |
+| 随题目附带小型代码 | `{}`，省略 `repo` 字段时从题目旁的 `repo/` 复制 | [环境冒烟](tasks/_smoke/task.json) |
+
+### 使用独立题源
+
+将示例中的仓库地址和提交号换成自己的。模型只看到指定提交的 `repo/` 里的文件。仓库根目录的说明、原仓库的 Git 历史和远端地址都留在工作区之外。
+
+```json
+{
+  "repo": {
+    "url": "https://github.com/example/my-bench-source.git",
+    "commit": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+    "path": "repo"
+  }
+}
+```
+
+直接运行评测即可，首次使用时宿主机 Git 自动下载指定版本。私有仓库需要宿主机 Git 已配置 HTTPS 凭证，或通过 GitHub CLI（`gh auth login`）保存了有访问权限的账号。下载过程不提示输入密码。地址须为 `https://github.com/<owner>/<repo>.git`，不能包含账号或令牌。
+
+题源缓存、宿主机 Git 和 gh 的凭证文件都不挂载给模型。下载过程排除 `GH_TOKEN`、`GITHUB_TOKEN` 和 `COPILOT_GITHUB_TOKEN`。这三个环境变量仍按原有模型服务白名单透传给容器，请避免用它们设置题源仓库的访问令牌。
+
+同一 URL 和提交共用一份本地缓存，命中后准备源码无需联网。下载失败、缓存损坏或指定版本不存在时会停止运行。若提示缓存损坏，可在没有运行时移走报错指出的缓存目录，下次会重新下载。
+
+要更新题源，在题源仓库修改并推送代码，用 `git rev-parse HEAD` 获取完整的 40 位提交号。只更新需要切换版本的题目的 `repo.commit`，保留旧提交供历史评测使用。`repo.path` 填写仓库内的相对子目录。运行器核对工作区初始提交的 Git 树与指定子目录一致。已提交的文件即使匹配 `.gitignore` 或 `export-ignore` 也会保留。暂不支持 Git 子模块。
+
+所有模式都在宿主机以固定身份 `my-bench <bench@localhost>` 创建独立的初始提交。题源中的 `AGENTS.md` 会交给 pi 读取。复制本地题目时排除任何层级的 `.git`。工作区拒绝特殊文件、绝对符号链接和指向目录外的链接。
 
 ## 运行命令
 
@@ -97,7 +125,9 @@ node src/cli.ts run --task _smoke --role lead \
 node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking off --dry-run
 ```
 
-`--dry-run` 仍会创建一个 runs 目录，meta 状态为 `dry-run`，不要求终端。`lead` 和带 `--interactive` 的 `plain` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端；退出 pi 后才收集产物。默认 `plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
+`--dry-run` 可选，正式评测前无需预演。它仍会按需下载题源，创建 runs 目录并保留可检查的工作区和配置。meta 状态为 `dry-run`，不要求终端。
+
+`lead` 和带 `--interactive` 的 `plain` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端，退出 pi 后才收集产物。默认 `plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
 
 启动失败、模型错误或中断时尽量保留并收集已有产物。`meta.exitCode` 保留真实 Docker/pi 退出码；未启动则为 null。若 pi 返回 0 但会话显示模型/子 agent 失败或收集不完整，CLI 仍返回 1，见 meta.errors。这不是质量评分；产物正确与否完全由人判断。
 
@@ -172,7 +202,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 
 | 路径 | 内容 |
 |---|---|
-| `meta.json` | 请求配置、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
+| `meta.json` | 请求配置、Git 题源及固定版本（`repo`）、初始 Git 树（`baselineTree`）、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
 | `prompt.md` | 此次首条消息的快照 |
 | `command.json` | 实际 Docker argv，凭证只有变量名和挂载路径 |
 | `agent/` | 本次独立 pi 配置（含 models.json 和 Fast 扩展）、角色提示词、lead.json，以及 pi 自己生成的状态 |
@@ -182,7 +212,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 | `stderr.log` | 仅非交互：原始标准错误 |
 | `diff.patch` | 对初始基线的 binary-safe Git diff，包含未忽略的新文件、修改和删除 |
 | `usage.json` | 主模型、各子 agent、额外会话开销及合计，含调用明细、实际主模型、警告/失败记录 |
-| `baseline.git/` | 宿主机保留的可信初始 Git 元数据，不挂载；防止 agent 改写 .git/config 后触发宿主机 hooks/filters |
+| `baseline.git/` | 宿主机保留的可信初始 Git 元数据，不挂载，防止 agent 改写 .git/config 后触发宿主机 hooks/filters |
 
 收集使用可信 Git 元数据和临时 index 执行 `git add -A` + `git diff --cached <baseline>`，不向 workspace 新增提交、不改 workspace 的 index、不 reset 掉产物。workspace 因 agent 修改而 dirty 是正常现象，新增文件仍显示为 untracked；它不是一次伪造的“干净提交”。遵守 `.gitignore`，不收集忽略的新文件、空目录或 Git 无法表达的文件元数据。
 
@@ -196,6 +226,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。测试临时文件只在本仓库 `runs/` 中创建并清理，不调用 Docker 或模型。
+测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存和子目录隔离。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。

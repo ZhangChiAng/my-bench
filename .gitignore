@@ -1,3 +1,4 @@
 runs/
+/.cache/
 .tools/
 .DS_Store

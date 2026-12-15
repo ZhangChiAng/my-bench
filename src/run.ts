@@ -8,6 +8,8 @@ import type { RunOptions } from "./common.ts";
 import { collect } from "./collect.ts";
 import { containerEnv, providerEnvNames } from "./providers.ts";
 import { loadRoles, piArgs, prepareRole } from "./roles.ts";
+import { materializeGitSource, parseGitSource } from "./sources.ts";
+import type { GitSource } from "./sources.ts";
 
 export interface ContainerConfig {
 	runDir: string;
@@ -39,14 +41,28 @@ export function dockerArgs(config: ContainerConfig): string[] {
 	return args;
 }
 
-export async function initializeWorkspace(repo: string, runDir: string): Promise<string> {
+export async function initializeWorkspace(
+	repo: string | GitSource | null, runDir: string, { root = ROOT } = {},
+): Promise<string> {
 	const workspace = join(runDir, "workspace");
-	await copyTree(repo, workspace);
+	let expectedTree: string | undefined;
+	if (typeof repo === "string") {
+		if (!(await lstat(repo)).isDirectory()) throw new Error("repo/ 必须是目录，不能是符号链接");
+		await copyTree(repo, workspace);
+	} else if (repo === null) {
+		await mkdir(workspace);
+	} else {
+		expectedTree = await materializeGitSource(repo, join(root, ".cache/sources"), workspace);
+	}
 	git(workspace, ["init", "--template=", "--initial-branch=main"]);
 	git(workspace, ["config", "--local", "core.ignorecase", "false"]);
 	git(workspace, ["config", "user.name", "my-bench"]);
 	git(workspace, ["config", "user.email", "bench@localhost"]);
-	git(workspace, ["add", "-A"]);
+	// The remote tree can contain tracked files that also match its .gitignore.
+	git(workspace, expectedTree ? ["add", "-f", "-A"] : ["add", "-A"]);
+	if (expectedTree && git(workspace, ["write-tree"]) !== expectedTree) {
+		throw new Error("工作区与题源提交的目录内容不一致，已停止运行");
+	}
 	git(workspace, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Benchmark baseline"]);
 	const baseline = git(workspace, ["rev-parse", "HEAD"]);
 	// Kept outside the mounted workspace: the model cannot replace our diff's Git config/hooks.
@@ -119,14 +135,13 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(options.task)) throw new Error("task 必须是 tasks/ 下的单个目录名");
 	const taskDir = join(root, "tasks", options.task);
 	if (!inside(join(root, "tasks"), await realpath(taskDir))) throw new Error("题目目录不能指向 tasks/ 外部");
-	const repo = join(taskDir, "repo");
-	if (!(await lstat(repo)).isDirectory()) throw new Error("repo/ 必须是目录，不能是符号链接");
 	for (const file of ["task.json", "prompt.md"]) {
 		if (!(await lstat(join(taskDir, file))).isFile()) throw new Error(`${file} 必须是普通文件`);
 	}
 	const task = JSON.parse(await readFile(join(taskDir, "task.json"), "utf8"));
-	if (!task || typeof task !== "object" || Array.isArray(task) || Object.keys(task).some((key) => key !== "image")) throw new Error("task.json 只能包含可选的 image 字段");
+	if (!task || typeof task !== "object" || Array.isArray(task) || Object.keys(task).some((key) => !["image", "repo"].includes(key))) throw new Error("task.json 只能包含 image、repo 字段");
 	if (task.image !== undefined && (typeof task.image !== "string" || !task.image.trim() || task.image.startsWith("-") || /\s/.test(task.image))) throw new Error("task.json.image 无效");
+	const repo = task.repo === undefined ? join(taskDir, "repo") : task.repo === null ? null : parseGitSource(task.repo);
 	const prompt = await readFile(join(taskDir, "prompt.md"), "utf8");
 	if (!prompt.trim()) throw new Error("prompt.md 不能为空");
 	const vendorDir = join(root, "vendor/pi-lead");
@@ -146,7 +161,9 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	const runDir = join(root, "runs", id);
 	await mkdir(runDir, { recursive: true, mode: 0o700 });
 	for (const name of ["agent", "sessions"]) await mkdir(join(runDir, name), { mode: 0o700 });
-	const baseline = await initializeWorkspace(repo, runDir);
+	const baseline = await initializeWorkspace(repo, runDir, { root });
+	const workspace = join(runDir, "workspace");
+	const baselineTree = git(workspace, ["rev-parse", "HEAD^{tree}"]);
 	// Runner-owned defaults only; never copy the host's pi configuration.
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
 	await prepareRole(join(runDir, "agent"), role, options);
@@ -158,6 +175,7 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	};
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
+		repo: typeof repo === "string" ? undefined : repo, baselineTree,
 		piVersion: PI_VERSION, piLead: vendor, image, imageId: null as string | null, baseline,
 		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
 		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
