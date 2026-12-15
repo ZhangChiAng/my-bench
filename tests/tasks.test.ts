@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { copyTree, git, json, ROOT } from "../src/common.ts";
-import { dockerArgs, prepareRun } from "../src/run.ts";
+import { dockerArgs, finishRun, prepareRun } from "../src/run.ts";
 import { sourceCachePath } from "../src/sources.ts";
 
 const options = { task: "fixture", role: "plain", model: "provider/model", thinking: "off" } as const;
@@ -34,11 +34,14 @@ test("the selected Git subtree becomes the only baseline and its provenance stay
 	const repo = { url: "https://github.com/example/source.git", commit: git(origin, ["rev-parse", "HEAD"]), path: "repo" };
 	const cache = sourceCachePath(repo, join(root, ".cache/sources"));
 	git(origin, ["clone", "--bare", "--no-hardlinks", origin, cache]);
-	await json(task, { repo });
+	await json(task, { repo, cleanup: "if-unchanged" });
 	const prepared = await prepareRun({ ...options, dryRun: true }, root);
 	const { runDir, meta, config } = prepared;
 	assert.deepEqual(meta.repo, repo);
 	assert.equal(meta.baselineTree, git(origin, ["rev-parse", "HEAD:repo"]));
+	assert.equal(meta.cleanup.status, "kept");
+	assert.equal(prepared.initialFingerprint, undefined);
+	await assert.rejects(lstat(join(runDir, "baseline.git")), { code: "ENOENT" });
 	const workspace = join(runDir, "workspace");
 	assert.equal(await readFile(join(workspace, "README.md"), "utf8"), "project docs");
 	assert.equal(git(workspace, ["log", "--all", "--format=%s"]), "Benchmark baseline");
@@ -48,19 +51,49 @@ test("the selected Git subtree becomes the only baseline and its provenance stay
 	for (const secret of [repo.url, repo.commit, ".cache/sources"]) assert.ok(!argv.includes(secret));
 });
 
-test("explicit empty tasks run without a repo directory", async (t) => {
+test("explicit empty tasks run without a repo directory and retain their workspace by default", async (t) => {
 	const { root, task } = await fixture(t);
 	await json(task, { repo: null });
 	const prepared = await prepareRun(options, root);
 	assert.deepEqual(await readdir(join(prepared.runDir, "workspace")), [".git"]);
 	assert.equal(prepared.meta.repo, null);
+	assert.equal(prepared.meta.cleanup.policy, "keep");
+	assert.equal(prepared.initialFingerprint, undefined);
+	await complete(prepared);
 	assert.ok((await lstat(join(prepared.runDir, "workspace"))).isDirectory());
 	assert.ok((await lstat(join(prepared.runDir, "baseline.git"))).isDirectory());
 });
 
-test("only explicit supported source configurations are accepted", async (t) => {
+async function complete(prepared: Awaited<ReturnType<typeof prepareRun>>, stopReason = "stop") {
+	const entry = { type: "message", message: { role: "assistant", stopReason, usage: { input: 1, output: 1 } } };
+	await writeFile(join(prepared.runDir, "sessions/main.jsonl"), JSON.stringify(entry) + "\n");
+	prepared.meta.exitCode = 0;
+	await finishRun(prepared);
+	return JSON.parse(await readFile(join(prepared.runDir, "meta.json"), "utf8"));
+}
+
+test("cleanup runs after collection, records its result and preserves model failures even on exit 0", async (t) => {
 	const { root, task } = await fixture(t);
-	for (const config of [{ repo: false }, { repo: {} }, { unknown: true }]) {
+	await json(task, { repo: null, cleanup: "if-unchanged" });
+	const ok = await prepareRun(options, root);
+	const meta = await complete(ok);
+	assert.equal(meta.status, "completed");
+	assert.equal(meta.cleanup.status, "removed");
+	for (const path of ["workspace", "baseline.git"]) await assert.rejects(lstat(join(ok.runDir, path)), { code: "ENOENT" });
+	for (const path of ["usage.json", "prompt.md", "sessions/main.jsonl", "diff.patch"]) {
+		assert.ok((await lstat(join(ok.runDir, path))).isFile());
+	}
+	const failed = await prepareRun(options, root);
+	const error = await complete(failed, "error");
+	assert.equal(error.status, "failed");
+	assert.equal(error.cleanup.status, "kept");
+	assert.ok((await lstat(join(failed.runDir, "workspace"))).isDirectory());
+	assert.ok((await lstat(join(failed.runDir, "baseline.git"))).isDirectory());
+});
+
+test("only explicit supported cleanup and source configurations are accepted", async (t) => {
+	const { root, task } = await fixture(t);
+	for (const config of [{ cleanup: null }, { cleanup: "always" }, { repo: false }, { repo: {} }, { unknown: true }]) {
 		await json(task, config);
 		await assert.rejects(prepareRun(options, root), /task.json/);
 	}

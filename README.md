@@ -31,7 +31,7 @@ vendor/pi-lead/      从指定 commit 的工作区白名单复制的固定副本
 images/base/         基础镜像 Dockerfile；上下文是仓库根目录
 tasks/<id>/          prompt.md + task.json，小型题目可附带 repo/
 .cache/sources/      按仓库和提交缓存的 Git 题源，不进 Git
-runs/<run-id>/       每次运行的全部产物，不进 Git
+runs/<run-id>/       每次运行的评测记录和按题目配置保留的工作区，不进 Git
 tests/               无网络、无模型调用的 Node 原生测试
 ```
 
@@ -42,7 +42,7 @@ tests/               无网络、无模型调用的 Node 原生测试
 ```text
 tasks/my-task/
 ├── prompt.md        首条用户消息，交互和单次模式都会发送
-└── task.json        题源和镜像设置
+└── task.json        题源、镜像和工作区保留设置
 ```
 
 任务 ID 必须是单个目录名。每题都要有非空的 `prompt.md` 和 `task.json`。`image` 可省略，默认 `my-bench/base:pi-1.10.0`。
@@ -63,7 +63,8 @@ tasks/my-task/
     "url": "https://github.com/example/my-bench-source.git",
     "commit": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
     "path": "repo"
-  }
+  },
+  "cleanup": "if-unchanged"
 }
 ```
 
@@ -76,6 +77,14 @@ tasks/my-task/
 要更新题源，在题源仓库修改并推送代码，用 `git rev-parse HEAD` 获取完整的 40 位提交号。只更新需要切换版本的题目的 `repo.commit`，保留旧提交供历史评测使用。`repo.path` 填写仓库内的相对子目录。运行器核对工作区初始提交的 Git 树与指定子目录一致。已提交的文件即使匹配 `.gitignore` 或 `export-ignore` 也会保留。暂不支持 Git 子模块。
 
 所有模式都在宿主机以固定身份 `my-bench <bench@localhost>` 创建独立的初始提交。题源中的 `AGENTS.md` 会交给 pi 读取。复制本地题目时排除任何层级的 `.git`。工作区拒绝特殊文件、绝对符号链接和指向目录外的链接。
+
+### 评测结束后保留什么
+
+`cleanup` 默认是 `"keep"`，保留全部现场。对于以查证为主的题，可以设置 `"if-unchanged"`。模型仍可写文件，运行器会在收集完会话、用量和改动后决定是否精简。
+
+只有运行成功、收集完整、`diff.patch` 为空且工作区前后指纹相同时，才移除本次的 `workspace/` 和 `baseline.git/`。检查范围包括被 Git 忽略的文件、空目录、权限、链接目标和 `.git`。如果工具刷新了 Git 索引，即使源码没变也可能保留完整现场。模型报错、运行中断、有改动或无法完成检查时都会保留现场。具体结果和原因见 `meta.json` 的 `cleanup`。
+
+两种设置都会保留题目、运行配置、会话、用量和 diff。精简只影响新运行结束后的磁盘占用，运行时仍需为完整工作区和 Git 副本留出空间。
 
 ## 运行命令
 
@@ -125,7 +134,7 @@ node src/cli.ts run --task _smoke --role lead \
 node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --thinking off --dry-run
 ```
 
-`--dry-run` 可选，正式评测前无需预演。它仍会按需下载题源，创建 runs 目录并保留可检查的工作区和配置。meta 状态为 `dry-run`，不要求终端。
+`--dry-run` 可选，正式评测前无需预演。它仍会按需下载题源，创建 runs 目录并保留可检查的工作区和配置，跳过 `baseline.git/` 副本和运行后的精简。meta 状态为 `dry-run`，不要求终端。
 
 `lead` 和带 `--interactive` 的 `plain` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端，退出 pi 后才收集产物。默认 `plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
 
@@ -202,17 +211,17 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 
 | 路径 | 内容 |
 |---|---|
-| `meta.json` | 请求配置、Git 题源及固定版本（`repo`）、初始 Git 树（`baselineTree`）、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
+| `meta.json` | 请求配置、Git 题源及固定版本（`repo`）、初始 Git 树（`baselineTree`）、精简结果（`cleanup`）、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
 | `prompt.md` | 此次首条消息的快照 |
 | `command.json` | 实际 Docker argv，凭证只有变量名和挂载路径 |
 | `agent/` | 本次独立 pi 配置（含 models.json 和 Fast 扩展）、角色提示词、lead.json，以及 pi 自己生成的状态 |
-| `workspace/` | 独立 Git 仓库及 agent 修改后的代码，可直接人工检查 |
+| `workspace/` | 独立 Git 仓库及 agent 修改后的代码，成功精简后移除 |
 | `sessions/*.jsonl` | 主会话完整记录；子 agent 完整消息在 subagent 工具结果 details.results[].messages |
 | `events.jsonl` | 仅非交互：原始 JSON 事件流，不拿它重复累计 usage |
 | `stderr.log` | 仅非交互：原始标准错误 |
 | `diff.patch` | 对初始基线的 binary-safe Git diff，包含未忽略的新文件、修改和删除 |
 | `usage.json` | 主模型、各子 agent、额外会话开销及合计，含调用明细、实际主模型、警告/失败记录 |
-| `baseline.git/` | 宿主机保留的可信初始 Git 元数据，不挂载，防止 agent 改写 .git/config 后触发宿主机 hooks/filters |
+| `baseline.git/` | 宿主机保留的可信初始 Git 元数据，不挂载，防止 agent 改写 .git/config 后触发宿主机 hooks/filters。预演时跳过，成功精简后移除 |
 
 收集使用可信 Git 元数据和临时 index 执行 `git add -A` + `git diff --cached <baseline>`，不向 workspace 新增提交、不改 workspace 的 index、不 reset 掉产物。workspace 因 agent 修改而 dirty 是正常现象，新增文件仍显示为 untracked；它不是一次伪造的“干净提交”。遵守 `.gitignore`，不收集忽略的新文件、空目录或 Git 无法表达的文件元数据。
 
@@ -226,6 +235,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存和子目录隔离。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
+测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。

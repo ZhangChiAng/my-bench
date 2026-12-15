@@ -21,6 +21,7 @@
 - `src/providers.ts`：依据 pi providers.md 维护允许透传的环境变量名。
 - `src/run.ts`：准备独立运行和仓库固定的 pi 配置副本、提交基线、挂载目录、核对镜像、运行 Docker 并记录元数据。
 - `src/sources.ts` 校验 GitHub 题源，按提交缓存源码，提取指定子目录并检查链接。
+- `src/cleanup.ts` 比较运行前后的工作区指纹，按题目设置精简成功且无改动的运行。
 - `src/collect.ts`：用可信 Git 元数据生成完整 diff，解析主会话和子 agent usage 并去重。
 - `tasks/_smoke/task.json`：冒烟题镜像配置，空对象选择基础镜像。
 - `tasks/_smoke/prompt.md`：要求读文件并写小文件，lead 模式先派 scout 再派 worker。
@@ -30,7 +31,8 @@
 - `tests/pi-config.test.ts`：Fast 请求扩展的 provider 限定、payload 校验及 thinking 保留测试。
 - `tests/collect.test.ts`：usage 统计/去重/异常及新增、删除、二进制、历史变化等 diff 回归测试。
 - `tests/sources.test.ts` 用本地 Git 仓库模拟下载，验证版本固定、离线缓存、文件完整性和目录边界。
-- `tests/tasks.test.ts` 验证题源配置、空仓库、工作区隔离和预演。
+- `tests/cleanup.test.ts` 验证精简条件、忽略文件、权限、链接和 Git 历史变化。
+- `tests/tasks.test.ts` 验证题源配置、工作区隔离、预演、运行收集与精简结果。
 
 ## 原样复制的 pi-lead 白名单文件
 
@@ -53,4 +55,4 @@
 ## 不进入 Git 的本机文件
 
 - `.cache/sources/` 存放各题源指定提交的 Git 缓存，仅供宿主机使用。
-- `runs/` 保存每次运行的会话、diff、用量、元数据及工作区。历史冒烟记录见 SMOKE.md。
+- `runs/` 保存每次运行的会话、diff、用量、元数据及按配置保留的工作区。历史冒烟记录见 SMOKE.md。

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
 import type { RunOptions } from "./common.ts";
+import { cleanupUnchanged, fingerprintWorkspace } from "./cleanup.ts";
 import { collect } from "./collect.ts";
 import { containerEnv, providerEnvNames } from "./providers.ts";
 import { loadRoles, piArgs, prepareRole } from "./roles.ts";
@@ -42,7 +43,7 @@ export function dockerArgs(config: ContainerConfig): string[] {
 }
 
 export async function initializeWorkspace(
-	repo: string | GitSource | null, runDir: string, { root = ROOT } = {},
+	repo: string | GitSource | null, runDir: string, { root = ROOT, dryRun = false } = {},
 ): Promise<string> {
 	const workspace = join(runDir, "workspace");
 	let expectedTree: string | undefined;
@@ -66,7 +67,7 @@ export async function initializeWorkspace(
 	git(workspace, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Benchmark baseline"]);
 	const baseline = git(workspace, ["rev-parse", "HEAD"]);
 	// Kept outside the mounted workspace: the model cannot replace our diff's Git config/hooks.
-	await cp(join(workspace, ".git"), join(runDir, "baseline.git"), { recursive: true });
+	if (!dryRun) await cp(join(workspace, ".git"), join(runDir, "baseline.git"), { recursive: true });
 	return baseline;
 }
 
@@ -139,9 +140,11 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 		if (!(await lstat(join(taskDir, file))).isFile()) throw new Error(`${file} 必须是普通文件`);
 	}
 	const task = JSON.parse(await readFile(join(taskDir, "task.json"), "utf8"));
-	if (!task || typeof task !== "object" || Array.isArray(task) || Object.keys(task).some((key) => !["image", "repo"].includes(key))) throw new Error("task.json 只能包含 image、repo 字段");
+	if (!task || typeof task !== "object" || Array.isArray(task) || Object.keys(task).some((key) => !["image", "repo", "cleanup"].includes(key))) throw new Error("task.json 只能包含 image、repo、cleanup 字段");
 	if (task.image !== undefined && (typeof task.image !== "string" || !task.image.trim() || task.image.startsWith("-") || /\s/.test(task.image))) throw new Error("task.json.image 无效");
 	const repo = task.repo === undefined ? join(taskDir, "repo") : task.repo === null ? null : parseGitSource(task.repo);
+	const policy = task.cleanup === undefined ? "keep" : task.cleanup;
+	if (policy !== "keep" && policy !== "if-unchanged") throw new Error("task.json.cleanup 必须为 keep 或 if-unchanged");
 	const prompt = await readFile(join(taskDir, "prompt.md"), "utf8");
 	if (!prompt.trim()) throw new Error("prompt.md 不能为空");
 	const vendorDir = join(root, "vendor/pi-lead");
@@ -161,9 +164,11 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	const runDir = join(root, "runs", id);
 	await mkdir(runDir, { recursive: true, mode: 0o700 });
 	for (const name of ["agent", "sessions"]) await mkdir(join(runDir, name), { mode: 0o700 });
-	const baseline = await initializeWorkspace(repo, runDir, { root });
+	const baseline = await initializeWorkspace(repo, runDir, { root, dryRun: options.dryRun });
 	const workspace = join(runDir, "workspace");
 	const baselineTree = git(workspace, ["rev-parse", "HEAD^{tree}"]);
+	const shouldCheck = policy === "if-unchanged" && !options.dryRun;
+	const initialFingerprint = shouldCheck ? await fingerprintWorkspace(workspace).catch(() => undefined) : undefined;
 	// Runner-owned defaults only; never copy the host's pi configuration.
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
 	await prepareRole(join(runDir, "agent"), role, options);
@@ -176,6 +181,7 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
 		repo: typeof repo === "string" ? undefined : repo, baselineTree,
+		cleanup: { policy, status: shouldCheck ? "pending" : "kept", reason: options.dryRun ? "dry-run" : shouldCheck ? "" : "按配置保留" },
 		piVersion: PI_VERSION, piLead: vendor, image, imageId: null as string | null, baseline,
 		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
 		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
@@ -183,7 +189,30 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 		durationMs: null as number | null, exitCode: null as number | null, signal: null as string | null,
 		status: options.dryRun ? "dry-run" : "prepared", errors: [] as string[],
 	};
-	return { runDir, baseline, config, meta };
+	return { runDir, baseline, config, meta, initialFingerprint };
+}
+
+export async function finishRun({ runDir, baseline, meta, initialFingerprint }: Awaited<ReturnType<typeof prepareRun>>) {
+	try {
+		const result = await collect(runDir, baseline);
+		meta.errors.push(...result.errors);
+		if (result.usage.failures.length) meta.errors.push(`会话中记录 ${result.usage.failures.length} 个模型/子 agent 失败，见 usage.json`);
+		if (result.usage.warnings.length) meta.errors.push(`会话收集有 ${result.usage.warnings.length} 个警告，见 usage.json`);
+		console.log(`usage 合计：${JSON.stringify(result.usage.total)}`);
+	} catch (error) { meta.errors.push(`收集失败：${(error as Error).message}`); }
+	meta.status = meta.exitCode === 0 && !meta.errors.length ? "completed" : "failed";
+	if (meta.cleanup.status === "pending") {
+		// Persist the run record before discarding any reproducible files.
+		await json(join(runDir, "meta.json"), meta);
+		const outcome = await cleanupUnchanged(runDir, initialFingerprint, meta.status === "completed");
+		Object.assign(meta.cleanup, outcome);
+		if (outcome.status === "failed") {
+			meta.errors.push(outcome.reason);
+			meta.status = "failed";
+		}
+		console.log(`工作区${outcome.status === "removed" ? "已精简" : outcome.status === "kept" ? "已保留" : "精简失败"}：${outcome.reason}`);
+	}
+	await json(join(runDir, "meta.json"), meta);
 }
 
 export async function run(options: RunOptions): Promise<number> {
@@ -203,7 +232,8 @@ export async function run(options: RunOptions): Promise<number> {
 		}
 	}
 	try {
-		const { runDir, baseline, config, meta } = await prepareRun(options);
+		const prepared = await prepareRun(options);
+		const { runDir, config, meta } = prepared;
 		await json(join(runDir, "meta.json"), meta);
 		console.log(`产物目录：${runDir}`);
 		if (options.dryRun) {
@@ -231,15 +261,7 @@ export async function run(options: RunOptions): Promise<number> {
 		} finally {
 			meta.endedAt = new Date().toISOString();
 			meta.durationMs = Math.round(performance.now() - started);
-			try {
-				const result = await collect(runDir, baseline);
-				meta.errors.push(...result.errors);
-				if (result.usage.failures.length) meta.errors.push(`会话中记录 ${result.usage.failures.length} 个模型/子 agent 失败，见 usage.json`);
-				if (result.usage.warnings.length) meta.errors.push(`会话收集有 ${result.usage.warnings.length} 个警告，见 usage.json`);
-				console.log(`usage 合计：${JSON.stringify(result.usage.total)}`);
-			} catch (error) { meta.errors.push(`收集失败：${(error as Error).message}`); }
-			meta.status = meta.exitCode === 0 && !meta.errors.length ? "completed" : "failed";
-			await json(join(runDir, "meta.json"), meta);
+			await finishRun(prepared);
 		}
 		console.log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
 		for (const error of meta.errors) console.error(error);
