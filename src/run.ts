@@ -43,6 +43,7 @@ export async function initializeWorkspace(repo: string, runDir: string): Promise
 	const workspace = join(runDir, "workspace");
 	await copyTree(repo, workspace);
 	git(workspace, ["init", "--template=", "--initial-branch=main"]);
+	git(workspace, ["config", "--local", "core.ignorecase", "false"]);
 	git(workspace, ["config", "user.name", "my-bench"]);
 	git(workspace, ["config", "user.email", "bench@localhost"]);
 	git(workspace, ["add", "-A"]);
