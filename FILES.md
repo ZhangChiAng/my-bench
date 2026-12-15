@@ -23,6 +23,7 @@
 - `src/sources.ts` 校验 GitHub 题源，按提交缓存源码，提取指定子目录并检查链接。
 - `src/cleanup.ts` 比较运行前后的工作区指纹，按题目设置精简成功且无改动的运行。
 - `src/collect.ts`：用可信 Git 元数据生成完整 diff，解析主会话和子 agent usage 并去重。
+- `tasks/01/{prompt.md,task.json}` 是 Airflow XCom 日志溯源题，源码取自独立仓库 [my-bench-airflow](https://github.com/ZhangChiAng/my-bench-airflow)。
 - `tasks/_smoke/task.json`：冒烟题镜像配置，空对象选择基础镜像。
 - `tasks/_smoke/prompt.md`：要求读文件并写小文件，lead 模式先派 scout 再派 worker。
 - `tasks/_smoke/repo/greeting.txt`：冒烟题的输入文本。

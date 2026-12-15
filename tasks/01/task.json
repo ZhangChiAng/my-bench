@@ -1,0 +1,8 @@
+{
+	"repo": {
+		"url": "https://github.com/ZhangChiAng/my-bench-airflow.git",
+		"commit": "d086537afaf4365535b643655ee9dbeeb6fef86f",
+		"path": "repo"
+	},
+	"cleanup": "if-unchanged"
+}

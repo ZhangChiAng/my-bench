@@ -49,19 +49,19 @@ tasks/my-task/
 
 | 初始工作区 | `task.json` 的写法 | 示例 |
 |---|---|---|
-| 取自独立 GitHub 仓库 | `repo` 填写仓库、提交和子目录，格式见下文 | — |
+| 取自独立 GitHub 仓库 | `repo` 填写仓库、提交和子目录，格式见下文 | [01，Airflow 日志溯源](tasks/01/task.json) |
 | 空仓库 | `{ "repo": null }`，无需创建空目录 | — |
 | 随题目附带小型代码 | `{}`，省略 `repo` 字段时从题目旁的 `repo/` 复制 | [环境冒烟](tasks/_smoke/task.json) |
 
 ### 使用独立题源
 
-将示例中的仓库地址和提交号换成自己的。模型只看到指定提交的 `repo/` 里的文件。仓库根目录的说明、原仓库的 Git 历史和远端地址都留在工作区之外。
+01 使用[为评测修改过的 Airflow](https://github.com/ZhangChiAng/my-bench-airflow)。以下配置让模型只看到该提交的 `repo/` 里的文件。仓库根目录的说明、原仓库的 Git 历史和远端地址都留在工作区之外。
 
 ```json
 {
   "repo": {
-    "url": "https://github.com/example/my-bench-source.git",
-    "commit": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+    "url": "https://github.com/ZhangChiAng/my-bench-airflow.git",
+    "commit": "d086537afaf4365535b643655ee9dbeeb6fef86f",
     "path": "repo"
   },
   "cleanup": "if-unchanged"
@@ -80,7 +80,7 @@ tasks/my-task/
 
 ### 评测结束后保留什么
 
-`cleanup` 默认是 `"keep"`，保留全部现场。对于以查证为主的题，可以设置 `"if-unchanged"`。模型仍可写文件，运行器会在收集完会话、用量和改动后决定是否精简。
+`cleanup` 默认是 `"keep"`，保留全部现场。对于 01 这类以查证为主的题，可以设置 `"if-unchanged"`。模型仍可写文件，运行器会在收集完会话、用量和改动后决定是否精简。
 
 只有运行成功、收集完整、`diff.patch` 为空且工作区前后指纹相同时，才移除本次的 `workspace/` 和 `baseline.git/`。检查范围包括被 Git 忽略的文件、空目录、权限、链接目标和 `.git`。如果工具刷新了 Git 索引，即使源码没变也可能保留完整现场。模型报错、运行中断、有改动或无法完成检查时都会保留现场。具体结果和原因见 `meta.json` 的 `cleanup`。
 
