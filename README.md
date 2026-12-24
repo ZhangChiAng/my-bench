@@ -86,6 +86,26 @@ tasks/my-task/
 
 两种设置都会保留题目、运行配置、会话、用量和 diff。精简只影响新运行结束后的磁盘占用，运行时仍需为完整工作区和 Git 副本留出空间。
 
+## 查询模型和推理档位
+
+```bash
+# 列出 pi 根据本地认证配置判断可用的模型
+node src/cli.ts models list
+node src/cli.ts models list --provider deepseek --json
+
+# 包括没有配置认证的模型
+node src/cli.ts models list --all --json
+
+# 按完整 ID 在全部模型中查找
+node src/cli.ts models show deepseek/deepseek-flash --json
+```
+
+查询使用本地基础镜像，先校验 pi 版本和 pi-lead 快照标识。独立查询容器禁用网络，只读挂载 `config/pi/models.json` 和可选的 `~/.pi/agent/auth.json`，按白名单透传已设置的环境变量。查询不创建评测工作区，不调用模型，也不刷新 OAuth。
+
+两条命令的 JSON 均含 `schemaVersion`、`piVersion`、`imageId` 和 `models` 数组。每个模型包含完整 `model`、`available`、`reasoning`、按 pi 顺序排列的 `thinkingLevels`、`contextWindow` 和 `maxTokens`。`list` 无匹配时返回空数组，`show` 找不到精确 ID 时以非零状态退出。
+
+按 `thinkingLevels` 选择推理档位。它来自镜像中 pi 的 `getSupportedThinkingLevels`，适用于本地目录和仓库的模型配置。`available` 仅表示 pi 在本地识别到可用配置，服务端权限、余额和在线目录可能不同。评测时仍需核对实际档位。
+
 ## 运行命令
 
 ```bash
@@ -260,6 +280,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖回答提取、JSON 命令输出、参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，使用模拟的 Docker 命令，不联网、不调用真实 Docker 或模型。
+测试覆盖回答提取、JSON 命令输出、离线模型查询、参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，使用模拟的 Docker 命令和 pi 模块，不联网、不调用真实 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。
