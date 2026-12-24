@@ -2,14 +2,19 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { assertNode22, THINKING_LEVELS } from "./common.ts";
 import type { RunOptions, Thinking } from "./common.ts";
+import { queryModels } from "./models.ts";
 import { run } from "./run.ts";
 
 const HELP = `用法：
+  node src/cli.ts models list [--provider <provider>] [--all] [--json]
+  node src/cli.ts models show <provider/id> [--json]
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
-    [--dry-run] [--interactive]
+    [--dry-run] [--interactive] [--json]
     [--scout-model <provider/id> --worker-model <provider/id>]
     [--scout-thinking <level> --worker-thinking <level>]
 
+models 使用基础镜像离线查询。list 默认列出本地有认证配置的模型，--all 包含未配置的模型。
+show 按完整 ID 查询推理档位。--json 只向 stdout 写入一个 JSON 对象。
 角色：plain、lead，以及 vendor/pi-lead/agents/*.md（目前 scout、worker）。
 lead 固定交互 TUI；plain 默认单次 JSON，可用 --interactive 进入交互 TUI；scout/worker 固定单次 JSON。
 交互模式需要真实终端；--dry-run 只准备产物并打印 Docker 命令。
@@ -33,31 +38,78 @@ export function parseCli(argv: string[]): RunOptions | undefined {
 		args: argv, allowPositionals: true, strict: true,
 		options: {
 			task: { type: "string" }, role: { type: "string" }, model: { type: "string" }, thinking: { type: "string" },
-			"dry-run": { type: "boolean" }, interactive: { type: "boolean" },
+			"dry-run": { type: "boolean" }, interactive: { type: "boolean" }, json: { type: "boolean" },
 			"scout-model": { type: "string" }, "worker-model": { type: "string" },
 			"scout-thinking": { type: "string" }, "worker-thinking": { type: "string" },
 			help: { type: "boolean", short: "h" },
 		},
 	});
 	if (values.help || !argv.length) return undefined;
-	if (positionals.length !== 1 || positionals[0] !== "run") throw new Error("只支持 run 命令；用 --help 查看用法");
+	if (positionals.length !== 1 || positionals[0] !== "run") throw new Error("需要 run、models list 或 models show 命令；用 --help 查看用法");
 	if (!values.task || !values.role) throw new Error("必须指定 --task 和 --role");
 	return {
 		task: values.task, role: values.role, model: model(values.model, true)!, thinking: thinking(values.thinking, true)!,
 		scoutModel: model(values["scout-model"]), workerModel: model(values["worker-model"]),
 		scoutThinking: thinking(values["scout-thinking"]), workerThinking: thinking(values["worker-thinking"]),
-		dryRun: values["dry-run"], interactive: values.interactive,
+		dryRun: values["dry-run"], interactive: values.interactive, json: values.json,
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function parseModelsCli(argv: string[]) {
+	const { values, positionals } = parseArgs({
+		args: argv, allowPositionals: true, strict: true,
+		options: {
+			all: { type: "boolean" }, provider: { type: "string" }, json: { type: "boolean" },
+			help: { type: "boolean", short: "h" },
+		},
+	});
+	if (values.help) return undefined;
+	if (positionals[0] === "list" && positionals.length === 1) {
+		if (values.provider !== undefined && !/^[a-zA-Z0-9_.-]+$/.test(values.provider)) throw new Error("provider 无效");
+		return { provider: values.provider, all: values.all };
+	}
+	if (positionals[0] === "show" && positionals.length === 2 && !values.all && values.provider === undefined) {
+		return { model: model(positionals[1], true) };
+	}
+	throw new Error("用法：models list [--provider <provider>] [--all] 或 models show <provider/id>");
+}
+
+const direct = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+export async function main(argv: string[]): Promise<number> {
+	const json = argv.includes("--json");
 	try {
-		assertNode22();
-		const options = parseCli(process.argv.slice(2));
-		if (options) process.exitCode = await run(options);
-		else console.log(HELP);
+		if (direct) assertNode22();
+		if (argv[0] === "models") {
+			const options = parseModelsCli(argv.slice(1));
+			if (options) {
+				const result = await queryModels(options);
+				if (json) console.log(JSON.stringify(result));
+				else if (!result.models.length) console.log("没有匹配的模型。可用 models list --all 查看完整目录。");
+				else {
+					console.log("模型\t本地可用\t推理档位\t上下文\t最大输出");
+					for (const m of result.models) {
+						console.log([m.model, m.available ? "是" : "否", m.thinkingLevels.join(", "), m.contextWindow, m.maxTokens].join("\t"));
+					}
+				}
+				return 0;
+			}
+		} else {
+			const options = parseCli(argv);
+			if (options) {
+				const result = await run(options);
+				if (json) console.log(JSON.stringify(result));
+				return result.exitCode || (result.status === "failed" ? 1 : 0);
+			}
+		}
+		console.log(json ? JSON.stringify({ schemaVersion: 1, help: HELP }) : HELP);
+		return 0;
 	} catch (error) {
-		console.error(`错误：${(error as Error).message}`);
-		process.exitCode = 1;
+		const message = (error as Error).message;
+		if (json) console.log(JSON.stringify({ schemaVersion: 1, status: "failed", runId: null, errors: [message] }));
+		else console.error(`错误：${message}`);
+		return 1;
 	}
 }
+
+if (direct) process.exitCode = await main(process.argv.slice(2));

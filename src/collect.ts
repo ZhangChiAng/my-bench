@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { open, readdir, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { AnswerCollector, saveAnswer } from "./answer.ts";
 import { git, gitEnv, json } from "./common.ts";
 
 export interface Usage {
@@ -66,7 +67,8 @@ async function* lines(path: string): AsyncGenerator<string> {
 	if (pending) yield pending;
 }
 
-export async function collectUsage(sessionsDir: string) {
+export async function collectSessions(sessionsDir: string) {
+	const answers = new AnswerCollector();
 	const main = zeroUsage();
 	const overhead = zeroUsage();
 	const subagentTotal = zeroUsage();
@@ -87,9 +89,11 @@ export async function collectUsage(sessionsDir: string) {
 			let entry: Record<string, any>;
 			try { entry = object(JSON.parse(line)); }
 			catch {
+				answers.observe({}, session, lineNumber);
 				warnings.push(`${session}:${lineNumber}: 无效 JSON（可能被中断），已跳过`);
 				continue;
 			}
+			if (files.length === 1) answers.observe(entry, session, lineNumber);
 			// /fork may copy earlier entries into another file; count each persisted call once.
 			if (entry.type !== "session" && entry.id && entry.timestamp) {
 				const key = `${entry.id}:${entry.timestamp}`;
@@ -141,10 +145,15 @@ export async function collectUsage(sessionsDir: string) {
 	add(total, main);
 	add(total, subagentTotal);
 	add(total, overhead);
-	return {
+	const usage = {
 		main, subagents: { total: subagentTotal, byAgent, calls }, overhead, total, actualModels,
 		sessions: files.map((file) => relative(sessionsDir, file)), duplicatesSkipped, warnings, failures,
 	};
+	return { usage, answer: answers.finish(files.length) };
+}
+
+export async function collectUsage(sessionsDir: string) {
+	return (await collectSessions(sessionsDir)).usage;
 }
 
 /** Trusted, unmounted Git metadata + temporary index: never trust agent-edited .git/config. */
@@ -172,7 +181,11 @@ export async function collect(runDir: string, baseline: string) {
 	const errors: string[] = [];
 	try { await collectDiff(runDir, baseline); }
 	catch (error) { errors.push(`diff 收集失败：${(error as Error).message}`); }
-	const usage = await collectUsage(join(runDir, "sessions"));
+	const { usage, answer } = await collectSessions(join(runDir, "sessions"));
 	await json(join(runDir, "usage.json"), usage);
-	return { usage, errors };
+	const source = await saveAnswer(runDir, answer).catch((error: Error) => {
+		errors.push(`回答收集失败：${error.message}`);
+		return { status: "invalid" as const, reason: "无法保存回答" };
+	});
+	return { usage, answer: source, errors };
 }

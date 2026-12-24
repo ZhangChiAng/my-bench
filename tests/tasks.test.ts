@@ -65,7 +65,7 @@ test("explicit empty tasks run without a repo directory and retain their workspa
 });
 
 async function complete(prepared: Awaited<ReturnType<typeof prepareRun>>, stopReason = "stop") {
-	const entry = { type: "message", message: { role: "assistant", stopReason, usage: { input: 1, output: 1 } } };
+	const entry = { type: "message", message: { role: "assistant", stopReason, content: "Evidence", usage: { input: 1, output: 1 } } };
 	await writeFile(join(prepared.runDir, "sessions/main.jsonl"), JSON.stringify(entry) + "\n");
 	prepared.meta.exitCode = 0;
 	await finishRun(prepared);
@@ -80,12 +80,23 @@ test("cleanup runs after collection, records its result and preserves model fail
 	assert.equal(meta.status, "completed");
 	assert.equal(meta.cleanup.status, "removed");
 	for (const path of ["workspace", "baseline.git"]) await assert.rejects(lstat(join(ok.runDir, path)), { code: "ENOENT" });
-	for (const path of ["usage.json", "prompt.md", "sessions/main.jsonl", "diff.patch"]) {
+	for (const path of ["usage.json", "prompt.md", "sessions/main.jsonl", "diff.patch", "result.json", "answer.md"]) {
 		assert.ok((await lstat(join(ok.runDir, path))).isFile());
 	}
+	const summary = JSON.parse(await readFile(join(ok.runDir, "result.json"), "utf8"));
+	assert.equal(summary.cleanup.status, "removed");
+	assert.equal(summary.actualThinking, null);
+	assert.equal(summary.actualModel, null);
+	assert.equal(summary.answer.session, "main.jsonl");
+	assert.equal(await readFile(join(ok.runDir, "answer.md"), "utf8"), "Evidence");
 	const failed = await prepareRun(options, root);
 	const error = await complete(failed, "error");
 	assert.equal(error.status, "failed");
+	const failure = JSON.parse(await readFile(join(failed.runDir, "result.json"), "utf8"));
+	assert.equal(failure.status, "failed");
+	assert.equal(failure.exitCode, 0);
+	assert.equal(failure.artifacts.answer, null);
+	await assert.rejects(lstat(join(failed.runDir, "answer.md")), { code: "ENOENT" });
 	assert.equal(error.cleanup.status, "kept");
 	assert.ok((await lstat(join(failed.runDir, "workspace"))).isDirectory());
 	assert.ok((await lstat(join(failed.runDir, "baseline.git"))).isDirectory());
@@ -99,4 +110,26 @@ test("only explicit supported cleanup and source configurations are accepted", a
 	}
 	await json(task, {});
 	await assert.rejects(prepareRun(options, root), /repo/);
+});
+
+test("summaries do not infer a requested model or thinking level for mixed sessions", async (t) => {
+	const { root, task } = await fixture(t);
+	await json(task, { repo: null });
+	const prepared = await prepareRun(options, root);
+	const entries = ["high", "low"].map((thinkingLevel, i) => JSON.stringify({
+		type: "message", id: String(i),
+		message: {
+			role: "assistant", provider: "p", model: "m:v1", thinkingLevel, stopReason: i ? "stop" : "toolUse",
+			content: "Private answer", usage: { input: 3, cost: { total: 0.25 } },
+		},
+	}));
+	await writeFile(join(prepared.runDir, "sessions/main.jsonl"), entries.join("\n"));
+	prepared.meta.exitCode = 0;
+	const summary = await finishRun(prepared);
+	assert.deepEqual(summary.actualModels, ["p/m:v1:high", "p/m:v1:low"]);
+	assert.equal(summary.actualModel, null);
+	assert.equal(summary.actualThinking, null);
+	assert.equal(summary.usage?.estimatedCostUsd, 0.5);
+	assert.deepEqual(summary.answer, { status: "ok", session: "main.jsonl", line: 2, entryId: "1" });
+	assert.doesNotMatch(JSON.stringify(summary), /Private answer/);
 });

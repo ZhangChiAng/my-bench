@@ -1,13 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
 import type { RunOptions } from "./common.ts";
 import { cleanupUnchanged, fingerprintWorkspace } from "./cleanup.ts";
 import { collect } from "./collect.ts";
+import { authFile, inspectImage } from "./image.ts";
 import { containerEnv, providerEnvNames } from "./providers.ts";
+import { writeResult } from "./result.ts";
 import { loadRoles, piArgs, prepareRole } from "./roles.ts";
 import { materializeGitSource, parseGitSource } from "./sources.ts";
 import type { GitSource } from "./sources.ts";
@@ -71,32 +72,7 @@ export async function initializeWorkspace(
 	return baseline;
 }
 
-async function authFile(): Promise<string | undefined> {
-	const path = join(homedir(), ".pi/agent/auth.json");
-	try {
-		const stat = await lstat(path);
-		if (!stat.isFile()) throw new Error("auth.json 必须是普通文件（不自动创建或跟随符号链接）");
-		return path;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
-}
-
-function dockerOutput(args: string[]): string {
-	return execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }).trim();
-}
-
-/** Check the image snapshot before any provider request, including repository-specific images. */
-function inspectImage(image: string, sha256: string): string {
-	const id = dockerOutput(["image", "inspect", "--format", "{{.Id}}", image]);
-	const probe = `const fs=require('node:fs'); console.log(JSON.stringify({pi:require('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version,vendor:JSON.parse(fs.readFileSync('/opt/pi-lead/VENDOR.json','utf8')).sha256}));`;
-	const info = JSON.parse(dockerOutput(["run", "--rm", "--entrypoint", "node", id, "-e", probe]));
-	if (info.pi !== PI_VERSION || info.vendor !== sha256) throw new Error("镜像中的 pi/pi-lead 与本仓库不一致，请重建基础镜像和题源镜像");
-	return id;
-}
-
-async function executeDocker(args: string[], interactive: boolean, runDir: string, containerName: string) {
+async function executeDocker(args: string[], interactive: boolean, runDir: string, containerName: string, jsonOutput = false) {
 	const stdout = interactive ? undefined : await open(join(runDir, "events.jsonl"), "w", 0o600);
 	const stderr = interactive ? undefined : await open(join(runDir, "stderr.log"), "w", 0o600);
 	let receivedSignal: NodeJS.Signals | undefined;
@@ -116,7 +92,11 @@ async function executeDocker(args: string[], interactive: boolean, runDir: strin
 	process.on("SIGTERM", onTerminate);
 	try {
 		return await new Promise<{ exitCode: number; signal: string | null }>((resolve, reject) => {
-			const child = spawn("docker", args, { stdio: interactive ? "inherit" : ["ignore", stdout!.fd, stderr!.fd], env: containerEnv(process.env) });
+			// Keep the TUI on the terminal when stdout is reserved for a JSON document.
+			const child = spawn("docker", args, {
+				stdio: interactive ? ["inherit", jsonOutput ? 2 : 1, 2] : ["ignore", stdout!.fd, stderr!.fd],
+				env: containerEnv(process.env),
+			});
 			child.on("error", reject);
 			child.on("close", (code, signal) => resolve({ exitCode: code ?? (receivedSignal === "SIGINT" ? 130 : 1), signal: receivedSignal ?? signal }));
 		});
@@ -192,13 +172,16 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	return { runDir, baseline, config, meta, initialFingerprint };
 }
 
-export async function finishRun({ runDir, baseline, meta, initialFingerprint }: Awaited<ReturnType<typeof prepareRun>>) {
+export async function finishRun(prepared: Awaited<ReturnType<typeof prepareRun>>, log = console.log) {
+	const { runDir, baseline, meta, initialFingerprint } = prepared;
+	let collected: Awaited<ReturnType<typeof collect>> | undefined;
 	try {
-		const result = await collect(runDir, baseline);
-		meta.errors.push(...result.errors);
-		if (result.usage.failures.length) meta.errors.push(`会话中记录 ${result.usage.failures.length} 个模型/子 agent 失败，见 usage.json`);
-		if (result.usage.warnings.length) meta.errors.push(`会话收集有 ${result.usage.warnings.length} 个警告，见 usage.json`);
-		console.log(`usage 合计：${JSON.stringify(result.usage.total)}`);
+		collected = await collect(runDir, baseline);
+		const { usage, errors } = collected;
+		meta.errors.push(...errors);
+		if (usage.failures.length) meta.errors.push(`会话中记录 ${usage.failures.length} 个模型/子 agent 失败，见 usage.json`);
+		if (usage.warnings.length) meta.errors.push(`会话收集有 ${usage.warnings.length} 个警告，见 usage.json`);
+		log(`usage 合计：${JSON.stringify(usage.total)}`);
 	} catch (error) { meta.errors.push(`收集失败：${(error as Error).message}`); }
 	meta.status = meta.exitCode === 0 && !meta.errors.length ? "completed" : "failed";
 	if (meta.cleanup.status === "pending") {
@@ -210,13 +193,16 @@ export async function finishRun({ runDir, baseline, meta, initialFingerprint }: 
 			meta.errors.push(outcome.reason);
 			meta.status = "failed";
 		}
-		console.log(`工作区${outcome.status === "removed" ? "已精简" : outcome.status === "kept" ? "已保留" : "精简失败"}：${outcome.reason}`);
+		log(`工作区${outcome.status === "removed" ? "已精简" : outcome.status === "kept" ? "已保留" : "精简失败"}：${outcome.reason}`);
 	}
 	await json(join(runDir, "meta.json"), meta);
+	return writeResult(prepared, collected?.answer ?? { status: "invalid", reason: "会话收集失败" }, collected?.usage);
 }
 
-export async function run(options: RunOptions): Promise<number> {
-	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
+export async function run(options: RunOptions) {
+	const log = options.json ? console.error : console.log;
+	const terminal = options.json ? process.stderr : process.stdout;
+	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !terminal.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
 	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
 	const lockPath = join(ROOT, "runs/.run.lock");
 	let locked = false;
@@ -235,12 +221,12 @@ export async function run(options: RunOptions): Promise<number> {
 		const prepared = await prepareRun(options);
 		const { runDir, config, meta } = prepared;
 		await json(join(runDir, "meta.json"), meta);
-		console.log(`产物目录：${runDir}`);
+		log(`产物目录：${runDir}`);
 		if (options.dryRun) {
 			const args = dockerArgs(config);
 			await json(join(runDir, "command.json"), { command: "docker", args });
-			console.log(shellCommand("docker", args));
-			return 0;
+			if (!options.json) log(shellCommand("docker", args));
+			return await writeResult(prepared, { status: "not-run" });
 		}
 		meta.startedAt = new Date().toISOString();
 		const started = performance.now();
@@ -251,21 +237,20 @@ export async function run(options: RunOptions): Promise<number> {
 			await json(join(runDir, "command.json"), { command: "docker", args });
 			meta.status = "running";
 			await json(join(runDir, "meta.json"), meta);
-			console.log(shellCommand("docker", args));
-			const outcome = await executeDocker(args, config.interactive, runDir, config.name);
+			if (!options.json) log(shellCommand("docker", args));
+			const outcome = await executeDocker(args, config.interactive, runDir, config.name, options.json);
 			meta.exitCode = outcome.exitCode;
 			meta.signal = outcome.signal;
 			if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
 		} catch (error) {
 			meta.errors.push((error as Error).message);
-		} finally {
-			meta.endedAt = new Date().toISOString();
-			meta.durationMs = Math.round(performance.now() - started);
-			await finishRun(prepared);
 		}
-		console.log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
+		meta.endedAt = new Date().toISOString();
+		meta.durationMs = Math.round(performance.now() - started);
+		const summary = await finishRun(prepared, log);
+		log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
 		for (const error of meta.errors) console.error(error);
-		return meta.exitCode || (meta.errors.length ? 1 : 0);
+		return summary;
 	} finally {
 		if (locked) await rm(lockPath, { force: true });
 	}
