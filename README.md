@@ -1,6 +1,6 @@
 # my-bench
 
-私有 SWE benchmark 的第一阶段运行环境。被测对象是**不同模型 × thinking 在同一版本 pi 上的表现**，不是不同 agent 产品。每次在独立 Docker 容器中跑一个任务，保存会话、代码 diff 和 usage，供人工评审。
+私有 SWE benchmark 的第一阶段运行环境。被测对象是**不同模型 × thinking 在同一版本 pi 上的表现**，不是不同 agent 产品。每次在独立 Docker 容器中跑一个任务，保存最终回答、会话、代码 diff 和 usage，供评审。
 
 目前不做出题、脱敏、自动审计/评分、报告工具、题源仓库镜像、盲评、预算限制或重复采样。`_smoke` 只验证环境通路，不是正式评测题。
 
@@ -211,6 +211,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 
 | 路径 | 内容 |
 |---|---|
+| `answer.md` | 成功提取的主会话最终回答，保留 Markdown |
 | `meta.json` | 请求配置、Git 题源及固定版本（`repo`）、初始 Git 树（`baselineTree`）、精简结果（`cleanup`）、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
 | `prompt.md` | 此次首条消息的快照 |
 | `command.json` | 实际 Docker argv，凭证只有变量名和挂载路径 |
@@ -235,6 +236,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
+测试覆盖回答提取、参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。
