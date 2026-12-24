@@ -7,6 +7,7 @@
 - `package.json`：ES module、Node 22 要求和原生运行/测试/同步命令，无依赖。
 - `.gitignore` 排除题源缓存、运行产物、本机工具及系统临时文件。
 - `.dockerignore`：基础镜像仅接收 Dockerfile 和 pi-lead 副本，不带任务或凭证。
+- `AGENTS.md` 说明外层 Agent 如何使用评测工具和开发运行器。
 - `README.md`：中文使用指南、隔离边界、产物统计口径和已知限制。
 - `FILES.md`：逐文件清单。
 - `SMOKE.md`：实际构建、四角色冒烟用量、精确产物路径和交互参数验证记录。

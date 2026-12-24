@@ -1,6 +1,6 @@
 # my-bench
 
-私有 SWE benchmark 的第一阶段运行环境。被测对象是**不同模型 × thinking 在同一版本 pi 上的表现**，不是不同 agent 产品。每次在独立 Docker 容器中跑一个任务，保存最终回答、会话、代码 diff 和 usage，供评审。
+私有 SWE benchmark 的第一阶段运行环境。被测对象是**不同模型 × thinking 在同一版本 pi 上的表现**，不是不同 agent 产品。每次在独立 Docker 容器中跑一个任务，保存最终回答、会话、代码 diff 和 usage，供评审。使用和开发流程见 [AGENTS.md](AGENTS.md)。
 
 目前不做出题、脱敏、自动审计/评分、报告工具、题源仓库镜像、盲评、预算限制或重复采样。`_smoke` 只验证环境通路，不是正式评测题。
 
