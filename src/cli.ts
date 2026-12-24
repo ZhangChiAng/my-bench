@@ -6,7 +6,7 @@ import { run } from "./run.ts";
 
 const HELP = `用法：
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
-    [--dry-run] [--interactive]
+    [--dry-run] [--interactive] [--json]
     [--scout-model <provider/id> --worker-model <provider/id>]
     [--scout-thinking <level> --worker-thinking <level>]
 
@@ -33,7 +33,7 @@ export function parseCli(argv: string[]): RunOptions | undefined {
 		args: argv, allowPositionals: true, strict: true,
 		options: {
 			task: { type: "string" }, role: { type: "string" }, model: { type: "string" }, thinking: { type: "string" },
-			"dry-run": { type: "boolean" }, interactive: { type: "boolean" },
+			"dry-run": { type: "boolean" }, interactive: { type: "boolean" }, json: { type: "boolean" },
 			"scout-model": { type: "string" }, "worker-model": { type: "string" },
 			"scout-thinking": { type: "string" }, "worker-thinking": { type: "string" },
 			help: { type: "boolean", short: "h" },
@@ -46,18 +46,30 @@ export function parseCli(argv: string[]): RunOptions | undefined {
 		task: values.task, role: values.role, model: model(values.model, true)!, thinking: thinking(values.thinking, true)!,
 		scoutModel: model(values["scout-model"]), workerModel: model(values["worker-model"]),
 		scoutThinking: thinking(values["scout-thinking"]), workerThinking: thinking(values["worker-thinking"]),
-		dryRun: values["dry-run"], interactive: values.interactive,
+		dryRun: values["dry-run"], interactive: values.interactive, json: values.json,
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const direct = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+export async function main(argv: string[]): Promise<number> {
+	const json = argv.includes("--json");
 	try {
-		assertNode22();
-		const options = parseCli(process.argv.slice(2));
-		if (options) process.exitCode = await run(options);
-		else console.log(HELP);
+		if (direct) assertNode22();
+		const options = parseCli(argv);
+		if (options) {
+			const result = await run(options);
+			if (json) console.log(JSON.stringify(result));
+			return result.exitCode || (result.status === "failed" ? 1 : 0);
+		}
+		console.log(json ? JSON.stringify({ schemaVersion: 1, help: HELP }) : HELP);
+		return 0;
 	} catch (error) {
-		console.error(`错误：${(error as Error).message}`);
-		process.exitCode = 1;
+		const message = (error as Error).message;
+		if (json) console.log(JSON.stringify({ schemaVersion: 1, status: "failed", runId: null, errors: [message] }));
+		else console.error(`错误：${message}`);
+		return 1;
 	}
 }
+
+if (direct) process.exitCode = await main(process.argv.slice(2));

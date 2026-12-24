@@ -91,7 +91,7 @@ tasks/my-task/
 ```bash
 node src/cli.ts run --task <id> --role <role> \
 	--model <provider/id> --thinking <level> \
-	[--dry-run] [--interactive] \
+	[--dry-run] [--interactive] [--json] \
 	[--scout-model <provider/id>] [--worker-model <provider/id>] \
 	[--scout-thinking <level>] [--worker-thinking <level>]
 ```
@@ -139,6 +139,29 @@ node src/cli.ts run --task _smoke --role lead --model deepseek/deepseek-flash --
 `lead` 和带 `--interactive` 的 `plain` 使用 `docker run -it`，stdin/stdout/stderr 直接交给终端，退出 pi 后才收集产物。默认 `plain`、`scout`、`worker` 使用 `-p --mode json`，原样将 stdout 写入 `events.jsonl`、stderr 写入 `stderr.log`。交互会话保存在 `sessions/`，不额外录制终端屏幕。
 
 启动失败、模型错误或中断时尽量保留并收集已有产物。`meta.exitCode` 保留真实 Docker/pi 退出码；未启动则为 null。若 pi 返回 0 但会话显示模型/子 agent 失败或收集不完整，CLI 仍返回 1，见 meta.errors。这不是质量评分；产物正确与否完全由人判断。
+
+### 供外层 Agent 调用
+
+```bash
+node src/cli.ts run --task 01 --role plain \
+    --model deepseek/deepseek-flash --thinking low --json
+```
+
+每次完成准备的运行（含预演和执行失败）在结束时写入 `result.json`。加 `--json` 后，stdout 只输出同一份 JSON 对象，进度写入 stderr。交互模式此时要求 stdin 和 stderr 连接终端，TUI 输出也走 stderr。预演的 Docker 命令见 `command.json`。参数错误、运行锁冲突或准备失败等没有完整摘要的情形返回非零退出码，JSON 含 `status: "failed"`、`runId: null` 和 `errors`。
+
+| 摘要字段 | 使用方法 |
+|---|---|
+| `schemaVersion`、`runId`、`runDir` | 当前格式版本为 1。用绝对目录 `runDir` 和 `artifacts` 中的相对路径定位文件 |
+| `status`、`exitCode`、`signal`、`errors` | 区分 `dry-run`、`completed` 和 `failed`。`exitCode` 是容器退出码，收集出错时即使容器返回 0，CLI 仍返回非零 |
+| `task`、`role`、`interactive`、`model`、`requestedThinking` | 请求的题目、角色、交互模式、模型和推理档位 |
+| `actualModels`、`actualModel`、`actualThinking` | 前者列出 `usage.actualModels` 的主会话配置键。只有一种配置时提取模型和档位，未知字段为 `null`。混合配置或无记录时两个单值均为 `null` |
+| `piVersion`、`imageId`、`baselineTree` | 核对环境与初始源码，题源提交及子 Agent 配置见 `meta.json` |
+| `durationMs`、`usage` | 耗时、各类 Token、轮数和 `estimatedCostUsd`。预演时两者为 `null`，详细用量见 `usage.json` |
+| `answer`、`artifacts`、`cleanup` | 回答提取状态、文件路径和工作区精简结果 |
+
+**先检查运行状态，再检查回答。** `completed` 仅表示运行及原有产物收集流程成功。`answer.status` 为 `ok` 时，`artifacts.answer` 指向 `answer.md`，`answer.session` 是相对 `sessions/` 的文件名，`line` 从 1 开始，`entryId` 在缺失时为 `null`。运行器只提取主会话最后一条正常结束的助手消息中的文本，排除推理块、进度更新、工具调用和子 Agent 消息。
+
+遇到未完成的回答、截断或缺少文本时标记 `missing`，多会话或分支不明时标记 `ambiguous`，记录损坏或回答写入失败时标记 `invalid`。这些情形会给出 `answer.reason`，预演则标记 `not-run`。只有 `ok` 才生成 `answer.md`。答题质量和后续实验由评审者根据题目要求决定。
 
 ### GPT 默认配置
 
@@ -211,6 +234,7 @@ git add vendor/pi-lead && git commit -m "Sync pi-lead snapshot"
 
 | 路径 | 内容 |
 |---|---|
+| `result.json` | 供外层 Agent 读取的单次运行摘要，格式见上文 |
 | `answer.md` | 成功提取的主会话最终回答，保留 Markdown |
 | `meta.json` | 请求配置、Git 题源及固定版本（`repo`）、初始 Git 树（`baselineTree`）、精简结果（`cleanup`）、实际镜像 ID、pi 版本、pi-lead 来源/快照、基线 commit、起止时间、耗时毫秒、退出码、信号和收集错误 |
 | `prompt.md` | 此次首条消息的快照 |
@@ -236,6 +260,6 @@ usage 从持久化 sessions 读取，按 LF 分隔 JSONL；不会重复累加事
 node --test tests/*.test.ts
 ```
 
-测试覆盖回答提取、参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，不联网、不调用 Docker 或模型。
+测试覆盖回答提取、JSON 命令输出、参数、角色解析/扩展、交互 argv、凭证环境白名单、目录复制隔离、GPT Fast/872k 配置及 thinking 保留、lead 配置、会话/子 agent 去重、坏行与失败处理、新增/删除/二进制 diff、空仓库及被 agent 改写 Git 配置/历史的场景。题源下载用本地 Git 仓库模拟，覆盖固定版本、离线缓存、子目录隔离和工作区精简。测试临时文件只在本仓库 `runs/` 中创建并清理，使用模拟的 Docker 命令，不联网、不调用真实 Docker 或模型。
 
 历史版本曾完成真实 Docker 的 plain/scout/worker/lead 单次冒烟，详见 [SMOKE.md](SMOKE.md)。其中 lead 单次模式属于旧版行为，当前 lead 固定交互 TUI；历史记录不代表本次 Node 22 镜像的模型验证。交互 TUI 未自动操作，只检查最终 `-it`/pi 参数及子模型覆盖。
