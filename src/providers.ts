@@ -5,7 +5,7 @@ export const PROXY_ENV = [...PROXY_URL_ENV, "NO_PROXY", "no_proxy"] as const;
 // File/profile based credentials are intentionally excluded: no extra host mounts.
 export const PROVIDER_ENV = [
 	"ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANT_LING_API_KEY",
-	"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY",
+	"OPENAI_API_KEY", "OFOX_API_KEY", "DEEPSEEK_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY",
 	"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "MISTRAL_API_KEY", "GROQ_API_KEY",
 	"CEREBRAS_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY",
 	"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "OPENCODE_API_KEY", "RADIUS_API_KEY",
@@ -23,8 +23,8 @@ export const PROVIDER_ENV = [
 	...PROXY_ENV,
 ] as const;
 
-export function providerEnvNames(env: NodeJS.ProcessEnv = process.env): string[] {
-	return PROVIDER_ENV.filter((name) => Boolean(env[name]));
+export function providerEnvNames(env: NodeJS.ProcessEnv = process.env, withOfox = false): string[] {
+	return PROVIDER_ENV.filter(name => Boolean(env[name]) && (name !== "OFOX_API_KEY" || withOfox));
 }
 
 export function rewriteProxyUrl(value: string): string {

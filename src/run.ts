@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
@@ -7,9 +7,12 @@ import type { RunOptions } from "./common.ts";
 import { cleanupUnchanged, fingerprintWorkspace } from "./cleanup.ts";
 import { collect } from "./collect.ts";
 import { authFile, inspectImage } from "./image.ts";
+import { previewOfox } from "./models.ts";
+import { OFOX } from "./ofox.ts";
 import { containerEnv, providerEnvNames } from "./providers.ts";
 import { writeResult } from "./result.ts";
-import { loadRoles, piArgs, prepareRole } from "./roles.ts";
+import { loadRoles, piArgs, prepareRole, subagentModels } from "./roles.ts";
+import { planCases } from "./suites.ts";
 import { materializeGitSource, parseGitSource } from "./sources.ts";
 import type { GitSource } from "./sources.ts";
 
@@ -19,6 +22,7 @@ export interface ContainerConfig {
 	pi: string[];
 	interactive: boolean;
 	hidePiLead?: boolean;
+	fixedCatalog?: boolean;
 	authPath?: string;
 	envNames: string[];
 	name: string;
@@ -38,6 +42,7 @@ export function dockerArgs(config: ContainerConfig): string[] {
 	}
 	if (config.hidePiLead) args.push("--tmpfs", "/opt/pi-lead:ro,size=64k");
 	args.push("-e", "PI_CODING_AGENT_DIR=/agent");
+	if (config.fixedCatalog) args.push("-e", "PI_OFFLINE=1");
 	for (const name of config.envNames) args.push("-e", name);
 	args.push(config.image, "pi", ...config.pi);
 	return args;
@@ -112,7 +117,7 @@ async function executeDocker(args: string[], interactive: boolean, runDir: strin
 	}
 }
 
-export async function prepareRun(options: RunOptions, root = ROOT) {
+export async function readRunInputs(options: Pick<RunOptions, "task" | "role">, root = ROOT) {
 	if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(options.task)) throw new Error("task 必须是 tasks/ 下的单个目录名");
 	const taskDir = join(root, "tasks", options.task);
 	if (!inside(join(root, "tasks"), await realpath(taskDir))) throw new Error("题目目录不能指向 tasks/ 外部");
@@ -132,10 +137,42 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	if (await treeHash(vendorDir) !== vendor.sha256) throw new Error("vendor/pi-lead 内容与 VENDOR.json 不符，请通过同步脚本更新");
 	const role = (await loadRoles(vendorDir)).get(options.role);
 	if (!role) throw new Error(`未知角色：${options.role}`);
+	return { task, repo, policy, prompt, vendor, role, image: task.image ?? BASE_IMAGE };
+}
+
+export interface RunSnapshot {
+	round: { id: string; suite: string; index: number; modelsSha256: string };
+	models: string;
+	imageId: string;
+	inputHash: string;
+	baselineTree?: string;
+}
+
+export async function inputHash({ task, prompt, role, vendor }: Awaited<ReturnType<typeof readRunInputs>>) {
+	const extensions = await treeHash(join(ROOT, "config/pi/extensions"));
+	return createHash("sha256").update(JSON.stringify([task, prompt, role, vendor.sha256, PI_VERSION, extensions])).digest("hex");
+}
+
+export async function prepareRun(options: RunOptions, root = ROOT, snapshot?: RunSnapshot) {
+	const inputs = await readRunInputs(options, root);
+	if (snapshot && snapshot.inputHash !== await inputHash(inputs)) throw new Error("题目或运行环境已变化，请重新开始一轮评测");
+	const { repo, policy, prompt, vendor, role, image } = inputs;
 	if (options.interactive && !role.interactive && role.name !== "plain") throw new Error(`${role.name} 角色仅支持单次模式，不能使用 --interactive`);
 	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
 	const interactive = Boolean(options.interactive || role.interactive);
 	const hidePiLead = !role.subagents;
+	// An explicit OFOX run outside a suite is a single experiment, even when only a child uses OFOX.
+	const selections = [options, ...Object.values(subagentModels(role, options))].filter(s => s.model.startsWith(OFOX + "/"));
+	let imageId = snapshot?.imageId;
+	let modelsConfig = snapshot?.models;
+	let ofox;
+	if (!snapshot && selections.length) {
+		imageId = inspectImage(image, vendor.sha256);
+		const preview = await previewOfox(imageId);
+		planCases({ name: "run", models: selections.map(s => ({ model: s.model, thinking: [s.thinking] })) }, preview.models);
+		modelsConfig = preview.config;
+		ofox = preview.ofox;
+	}
 	// 北京时间固定为 UTC+8，不依赖宿主机时区；目录名保留时区偏移。
 	const timestamp = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()
 		.replace(/[:.]/g, "-").replace(/Z$/, "+0800");
@@ -147,22 +184,24 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	const baseline = await initializeWorkspace(repo, runDir, { root, dryRun: options.dryRun });
 	const workspace = join(runDir, "workspace");
 	const baselineTree = git(workspace, ["rev-parse", "HEAD^{tree}"]);
+	if (snapshot?.baselineTree && baselineTree !== snapshot.baselineTree) throw new Error("题源初始树与本轮已有运行不一致");
 	const shouldCheck = policy === "if-unchanged" && !options.dryRun;
 	const initialFingerprint = shouldCheck ? await fingerprintWorkspace(workspace).catch(() => undefined) : undefined;
 	// Runner-owned defaults only; never copy the host's pi configuration.
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
+	if (modelsConfig) await writeFile(join(runDir, "agent/models.json"), modelsConfig);
 	await prepareRole(join(runDir, "agent"), role, options);
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
-	const image = task.image ?? BASE_IMAGE;
 	const config: ContainerConfig = {
-		runDir, image, interactive, hidePiLead, pi: piArgs(role, options, prompt),
-		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
+		runDir, image: imageId ?? image, interactive, hidePiLead, pi: piArgs(role, options, prompt), fixedCatalog: Boolean(modelsConfig),
+		authPath: await authFile(), envNames: providerEnvNames(process.env, selections.length > 0), name: `my-bench-${randomUUID()}`,
 	};
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
 		repo: typeof repo === "string" ? undefined : repo, baselineTree,
 		cleanup: { policy, status: shouldCheck ? "pending" : "kept", reason: options.dryRun ? "dry-run" : shouldCheck ? "" : "按配置保留" },
-		piVersion: PI_VERSION, piLead: vendor, image, imageId: null as string | null, baseline,
+		piVersion: PI_VERSION, piLead: vendor, image, imageId: imageId ?? null, baseline,
+		round: snapshot?.round, ofox,
 		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
 		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
 		createdAt: new Date().toISOString(), startedAt: null as string | null, endedAt: null as string | null,
@@ -199,59 +238,63 @@ export async function finishRun(prepared: Awaited<ReturnType<typeof prepareRun>>
 	return writeResult(prepared, collected?.answer ?? { status: "invalid", reason: "会话收集失败" }, collected?.usage);
 }
 
+export async function withRunLock<T>(action: () => Promise<T>): Promise<T> {
+	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
+	const lockPath = join(ROOT, "runs/.run.lock");
+	const lock = await open(lockPath, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "EEXIST") throw new Error("已有运行锁 runs/.run.lock；不要并发刷新 OAuth。确认无运行后可手动删除旧锁。");
+		throw error;
+	});
+	try {
+		await lock.writeFile(`${process.pid}\n`);
+		return await action();
+	} finally {
+		await lock.close();
+		await rm(lockPath, { force: true });
+	}
+}
+
 export async function run(options: RunOptions) {
+	return options.dryRun ? runOnce(options) : withRunLock(() => runOnce(options));
+}
+
+/** Caller holds the run lock for the entire operation, including round bookkeeping. */
+export async function runOnce(options: RunOptions, snapshot?: RunSnapshot) {
 	const log = options.json ? console.error : console.log;
 	const terminal = options.json ? process.stderr : process.stdout;
 	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !terminal.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
-	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
-	const lockPath = join(ROOT, "runs/.run.lock");
-	let locked = false;
-	if (!options.dryRun) {
-		try {
-			const lock = await open(lockPath, "wx", 0o600);
-			locked = true;
-			await lock.writeFile(`${process.pid}\n`);
-			await lock.close();
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("已有运行锁 runs/.run.lock；不要并发刷新 OAuth。确认无运行后可手动删除旧锁。");
-			throw error;
-		}
+	const prepared = await prepareRun(options, ROOT, snapshot);
+	const { runDir, config, meta } = prepared;
+	await json(join(runDir, "meta.json"), meta);
+	log(`产物目录：${runDir}`);
+	if (options.dryRun) {
+		const args = dockerArgs(config);
+		await json(join(runDir, "command.json"), { command: "docker", args });
+		if (!options.json) log(shellCommand("docker", args));
+		return await writeResult(prepared, { status: "not-run" });
 	}
+	meta.startedAt = new Date().toISOString();
+	const started = performance.now();
 	try {
-		const prepared = await prepareRun(options);
-		const { runDir, config, meta } = prepared;
+		if (snapshot || !meta.imageId) meta.imageId = inspectImage(config.image, meta.piLead.sha256);
+		if (snapshot && meta.imageId !== snapshot.imageId) throw new Error("实际镜像与本轮快照不一致");
+		config.image = meta.imageId;
+		const args = dockerArgs(config);
+		await json(join(runDir, "command.json"), { command: "docker", args });
+		meta.status = "running";
 		await json(join(runDir, "meta.json"), meta);
-		log(`产物目录：${runDir}`);
-		if (options.dryRun) {
-			const args = dockerArgs(config);
-			await json(join(runDir, "command.json"), { command: "docker", args });
-			if (!options.json) log(shellCommand("docker", args));
-			return await writeResult(prepared, { status: "not-run" });
-		}
-		meta.startedAt = new Date().toISOString();
-		const started = performance.now();
-		try {
-			meta.imageId = inspectImage(config.image, meta.piLead.sha256);
-			config.image = meta.imageId;
-			const args = dockerArgs(config);
-			await json(join(runDir, "command.json"), { command: "docker", args });
-			meta.status = "running";
-			await json(join(runDir, "meta.json"), meta);
-			if (!options.json) log(shellCommand("docker", args));
-			const outcome = await executeDocker(args, config.interactive, runDir, config.name, options.json);
-			meta.exitCode = outcome.exitCode;
-			meta.signal = outcome.signal;
-			if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
-		} catch (error) {
-			meta.errors.push((error as Error).message);
-		}
-		meta.endedAt = new Date().toISOString();
-		meta.durationMs = Math.round(performance.now() - started);
-		const summary = await finishRun(prepared, log);
-		log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
-		for (const error of meta.errors) console.error(error);
-		return summary;
-	} finally {
-		if (locked) await rm(lockPath, { force: true });
+		if (!options.json) log(shellCommand("docker", args));
+		const outcome = await executeDocker(args, config.interactive, runDir, config.name, options.json);
+		meta.exitCode = outcome.exitCode;
+		meta.signal = outcome.signal;
+		if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
+	} catch (error) {
+		meta.errors.push((error as Error).message);
 	}
+	meta.endedAt = new Date().toISOString();
+	meta.durationMs = Math.round(performance.now() - started);
+	const summary = await finishRun(prepared, log);
+	log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
+	for (const error of meta.errors) console.error(error);
+	return summary;
 }

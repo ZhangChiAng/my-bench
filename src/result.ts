@@ -30,6 +30,7 @@ export async function writeResult(
 	const result = {
 		schemaVersion: 1,
 		runId: basename(runDir), runDir, status: meta.status,
+		round: meta.round,
 		task: meta.task, role: meta.role, interactive: meta.interactive,
 		model: meta.model, requestedThinking: meta.thinking, ...observedModels(usage),
 		piVersion: meta.piVersion, imageId: meta.imageId, baselineTree: meta.baselineTree,
