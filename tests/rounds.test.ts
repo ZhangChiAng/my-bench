@@ -49,6 +49,7 @@ if (args[0] === "image") console.log("sha256:fake");
 else if (args[0] === "rm") process.exit(0);
 else if (args.includes("--input-type=module")) {
 	const config = JSON.parse(readFileSync(mount(":/agent/models.json:ro")));
+	if (args.includes("OFOX_API_KEY") !== Boolean(config.providers["ofox.ai"])) process.exit(13);
 	const info = { available: true, reasoning: false, thinkingLevels: ["off"], contextWindow: 8192, maxTokens: 2048 };
 	const result = [{ ...info, model: "${other}" }];
 	if (args.includes("profiles")) result.push({ ...info, model: "google/gemini-test", reasoning: true, thinkingLevelMap: { off: null, low: "low", high: "high" } });
@@ -95,6 +96,11 @@ test("rounds sync once, pin the original suite and config, and keep dry runs out
 	assert.equal(dry.round.id, roundId);
 	assert.equal(dry.round.index, 1);
 	assert.equal(dry.status, "dry-run");
+	const command = await readFile(join(dry.runDir, "command.json"), "utf8");
+	assert.match(command, /OFOX_API_KEY/);
+	assert.doesNotMatch(command, /sensitive-value/);
+	const native = cli(["run", roundId, "3", "--dry-run"]);
+	assert.doesNotMatch(await readFile(join(native.runDir, "command.json"), "utf8"), /OFOX_API_KEY/);
 	assert.equal(await readFile(join(dry.runDir, "agent/models.json"), "utf8"), config);
 	assert.deepEqual(cli(["status", roundId]).attempts, []);
 	const result = cli(["run", roundId, "1"]);

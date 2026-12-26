@@ -194,7 +194,7 @@ export async function prepareRun(options: RunOptions, root = ROOT, snapshot?: Ru
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
 	const config: ContainerConfig = {
 		runDir, image: imageId ?? image, interactive, hidePiLead, pi: piArgs(role, options, prompt), fixedCatalog: Boolean(modelsConfig),
-		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
+		authPath: await authFile(), envNames: providerEnvNames(process.env, selections.length > 0), name: `my-bench-${randomUUID()}`,
 	};
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,

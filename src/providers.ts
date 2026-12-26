@@ -23,8 +23,8 @@ export const PROVIDER_ENV = [
 	...PROXY_ENV,
 ] as const;
 
-export function providerEnvNames(env: NodeJS.ProcessEnv = process.env): string[] {
-	return PROVIDER_ENV.filter((name) => Boolean(env[name]));
+export function providerEnvNames(env: NodeJS.ProcessEnv = process.env, withOfox = false): string[] {
+	return PROVIDER_ENV.filter(name => Boolean(env[name]) && (name !== "OFOX_API_KEY" || withOfox));
 }
 
 export function rewriteProxyUrl(value: string): string {

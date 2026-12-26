@@ -46,9 +46,10 @@ console.log(JSON.stringify(runtime.getModels().map(m => ({
 }))));
 `;
 
-async function catalog(imageId: string, config = DEFAULT_CONFIG, profiles = false): Promise<(ModelInfo & Profile)[]> {
+async function catalog(imageId: string, config = DEFAULT_CONFIG, { profiles = false, withOfox = false } = {}): Promise<(ModelInfo & Profile)[]> {
 	if (!(await lstat(config)).isFile()) throw new Error("config/pi/models.json 必须是普通文件");
-	const auth = await authFile();
+	// The first pass only needs the pinned image's metadata, never account information.
+	const auth = profiles ? undefined : await authFile();
 	if (config.includes(":") || auth?.includes(":")) throw new Error("挂载路径不能包含冒号");
 	const args = [
 		"run", "--rm", "--network", "none", "--entrypoint", "node",
@@ -57,7 +58,7 @@ async function catalog(imageId: string, config = DEFAULT_CONFIG, profiles = fals
 		"-v", `${config}:/agent/models.json:ro`,
 	];
 	if (auth) args.push("-v", `${auth}:/agent/auth.json:ro`);
-	for (const name of providerEnvNames()) args.push("-e", name);
+	if (!profiles) for (const name of providerEnvNames(process.env, withOfox)) args.push("-e", name);
 	args.push(imageId, "--input-type=module", "-e", PROBE);
 	if (profiles) args.push("profiles");
 	try {
@@ -79,11 +80,12 @@ async function catalog(imageId: string, config = DEFAULT_CONFIG, profiles = fals
 
 /** Generate one isolated pi config, then let that same image resolve credentials and thinking levels offline. */
 export async function snapshotModels(imageId: string, dir: string, withOfox: boolean, request = fetch) {
+	if (!(await lstat(DEFAULT_CONFIG)).isFile()) throw new Error("config/pi/models.json 必须是普通文件");
 	const file = join(dir, "models.json");
 	let ofox;
 	if (withOfox) {
 		const source = await fetchOfox(request);
-		const provider = ofoxProvider(source, await catalog(imageId, DEFAULT_CONFIG, true));
+		const provider = ofoxProvider(source, await catalog(imageId, DEFAULT_CONFIG, { profiles: true }));
 		const defaults = JSON.parse(await readFile(DEFAULT_CONFIG, "utf8"));
 		defaults.providers[OFOX] = provider;
 		await json(file, defaults);
@@ -91,7 +93,7 @@ export async function snapshotModels(imageId: string, dir: string, withOfox: boo
 	} else {
 		await copyFile(DEFAULT_CONFIG, file);
 	}
-	const models = await catalog(imageId, file);
+	const models = await catalog(imageId, file, { withOfox });
 	return { models, ofox };
 }
 
