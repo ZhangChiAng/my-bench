@@ -7,9 +7,12 @@ import type { RunOptions } from "./common.ts";
 import { cleanupUnchanged, fingerprintWorkspace } from "./cleanup.ts";
 import { collect } from "./collect.ts";
 import { authFile, inspectImage } from "./image.ts";
+import { previewOfox } from "./models.ts";
+import { OFOX } from "./ofox.ts";
 import { containerEnv, providerEnvNames } from "./providers.ts";
 import { writeResult } from "./result.ts";
-import { loadRoles, piArgs, prepareRole } from "./roles.ts";
+import { loadRoles, piArgs, prepareRole, subagentModels } from "./roles.ts";
+import { planCases } from "./suites.ts";
 import { materializeGitSource, parseGitSource } from "./sources.ts";
 import type { GitSource } from "./sources.ts";
 
@@ -158,6 +161,18 @@ export async function prepareRun(options: RunOptions, root = ROOT, snapshot?: Ru
 	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
 	const interactive = Boolean(options.interactive || role.interactive);
 	const hidePiLead = !role.subagents;
+	// An explicit OFOX run outside a suite is a single experiment, even when only a child uses OFOX.
+	const selections = [options, ...Object.values(subagentModels(role, options))].filter(s => s.model.startsWith(OFOX + "/"));
+	let imageId = snapshot?.imageId;
+	let modelsConfig = snapshot?.models;
+	let ofox;
+	if (!snapshot && selections.length) {
+		imageId = inspectImage(image, vendor.sha256);
+		const preview = await previewOfox(imageId);
+		planCases({ name: "run", models: selections.map(s => ({ model: s.model, thinking: [s.thinking] })) }, preview.models);
+		modelsConfig = preview.config;
+		ofox = preview.ofox;
+	}
 	// 北京时间固定为 UTC+8，不依赖宿主机时区；目录名保留时区偏移。
 	const timestamp = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()
 		.replace(/[:.]/g, "-").replace(/Z$/, "+0800");
@@ -174,19 +189,19 @@ export async function prepareRun(options: RunOptions, root = ROOT, snapshot?: Ru
 	const initialFingerprint = shouldCheck ? await fingerprintWorkspace(workspace).catch(() => undefined) : undefined;
 	// Runner-owned defaults only; never copy the host's pi configuration.
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
-	if (snapshot) await writeFile(join(runDir, "agent/models.json"), snapshot.models);
+	if (modelsConfig) await writeFile(join(runDir, "agent/models.json"), modelsConfig);
 	await prepareRole(join(runDir, "agent"), role, options);
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
 	const config: ContainerConfig = {
-		runDir, image: snapshot?.imageId ?? image, interactive, hidePiLead, pi: piArgs(role, options, prompt), fixedCatalog: Boolean(snapshot),
+		runDir, image: imageId ?? image, interactive, hidePiLead, pi: piArgs(role, options, prompt), fixedCatalog: Boolean(modelsConfig),
 		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
 	};
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
 		repo: typeof repo === "string" ? undefined : repo, baselineTree,
 		cleanup: { policy, status: shouldCheck ? "pending" : "kept", reason: options.dryRun ? "dry-run" : shouldCheck ? "" : "按配置保留" },
-		piVersion: PI_VERSION, piLead: vendor, image, imageId: snapshot?.imageId ?? null, baseline,
-		round: snapshot?.round,
+		piVersion: PI_VERSION, piLead: vendor, image, imageId: imageId ?? null, baseline,
+		round: snapshot?.round, ofox,
 		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
 		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
 		createdAt: new Date().toISOString(), startedAt: null as string | null, endedAt: null as string | null,
@@ -261,7 +276,7 @@ export async function runOnce(options: RunOptions, snapshot?: RunSnapshot) {
 	meta.startedAt = new Date().toISOString();
 	const started = performance.now();
 	try {
-		meta.imageId = inspectImage(config.image, meta.piLead.sha256);
+		if (snapshot || !meta.imageId) meta.imageId = inspectImage(config.image, meta.piLead.sha256);
 		if (snapshot && meta.imageId !== snapshot.imageId) throw new Error("实际镜像与本轮快照不一致");
 		config.image = meta.imageId;
 		const args = dockerArgs(config);

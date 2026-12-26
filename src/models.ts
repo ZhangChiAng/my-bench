@@ -95,12 +95,13 @@ export async function snapshotModels(imageId: string, dir: string, withOfox: boo
 	return { models, ofox };
 }
 
-async function preview(imageId: string) {
+export async function previewOfox(imageId: string) {
 	const root = join(ROOT, "runs");
 	await mkdir(root, { recursive: true, mode: 0o700 });
 	const dir = await mkdtemp(join(root, ".preview-"));
 	try {
-		return (await snapshotModels(imageId, dir, true)).models;
+		const result = await snapshotModels(imageId, dir, true);
+		return { ...result, config: await readFile(join(dir, "models.json"), "utf8") };
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -109,7 +110,7 @@ async function preview(imageId: string) {
 export async function queryModels(options: { all?: boolean; provider?: string; model?: string; withOfox?: boolean }) {
 	const vendor = JSON.parse(await readFile(join(ROOT, "vendor/pi-lead/VENDOR.json"), "utf8"));
 	const imageId = inspectImage(BASE_IMAGE, vendor.sha256);
-	const models = (await (options.withOfox ? preview(imageId) : catalog(imageId)))
+	const models = (options.withOfox ? (await previewOfox(imageId)).models : await catalog(imageId))
 		.filter(m => !options.provider || m.model.startsWith(`${options.provider}/`))
 		.filter(m => options.model ? m.model === options.model : options.all || m.available)
 		.sort((a, b) => a.model.localeCompare(b.model, "en"));

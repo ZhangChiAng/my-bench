@@ -69,7 +69,8 @@ else {
 }
 `, { mode: 0o700 });
 	function cli(args: string[], code = 0, env = {}) {
-		const child = spawnSync(process.execPath, ["--import", "./offline.mjs", "src/cli.ts", "suite", ...args, "--json"], {
+		const prefix = args[0] === "run" && args[1] === "--task" ? [] : ["suite"];
+		const child = spawnSync(process.execPath, ["--import", "./offline.mjs", "src/cli.ts", ...prefix, ...args, "--json"], {
 			cwd: root, encoding: "utf8", env: { HOME: root, PATH: root, OFOX_API_KEY: "sensitive-value", ...env },
 		});
 		assert.doesNotMatch(child.stdout + child.stderr, /sensitive-value/);
@@ -104,6 +105,17 @@ test("rounds sync once, pin the original suite and config, and keep dry runs out
 	assert.equal((await readFile(join(root, "fetch.log"), "utf8")).trim().split("\n").length, 3);
 	await writeFile(join(roundDir, "models.json"), "{}");
 	assert.match(cli(["run", roundId, "2"], 1).errors[0], /快照被修改/);
+});
+
+test("a standalone lead with only OFOX children syncs once and validates their selected levels", async t => {
+	const { root, cli } = await fixture(t);
+	const args = ["run", "--task", "_smoke", "--role", "lead", "--model", other, "--thinking", "off",
+		"--dry-run", "--scout-model", model, "--scout-thinking", "low", "--worker-model", model, "--worker-thinking"];
+	const result = cli([...args, "high"]);
+	assert.equal(result.status, "dry-run");
+	assert.equal((await readFile(join(root, "fetch.log"), "utf8")).trim().split("\n").length, 3);
+	assert.match(await readFile(join(result.runDir, "agent/models.json"), "utf8"), /google\/gemini-test/);
+	assert.match(cli([...args, "max"], 1).errors[0], /不支持 max/);
 });
 
 test("round preflight rejects invalid suites and leaves no stale plan after sync failure", async t => {

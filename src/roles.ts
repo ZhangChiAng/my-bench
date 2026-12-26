@@ -70,14 +70,17 @@ export async function loadRoles(vendorDir: string): Promise<Map<string, Role>> {
 	return roles;
 }
 
+export function subagentModels(role: Role, options: RunOptions) {
+	return Object.fromEntries((role.subagents ?? []).map(name => [name, {
+		model: (name === "scout" ? options.scoutModel : name === "worker" ? options.workerModel : undefined) ?? options.model,
+		thinking: (name === "scout" ? options.scoutThinking : name === "worker" ? options.workerThinking : undefined) ?? options.thinking,
+	}]));
+}
+
 export async function prepareRole(agentDir: string, role: Role, options: RunOptions): Promise<void> {
 	if (role.prompt !== undefined) await writeFile(join(agentDir, "role-prompt.md"), `${role.prompt}\n`);
 	if (role.subagents) {
-		const agents = Object.fromEntries(role.subagents.map((name) => [name, {
-			model: (name === "scout" ? options.scoutModel : name === "worker" ? options.workerModel : undefined) ?? options.model,
-			thinking: (name === "scout" ? options.scoutThinking : name === "worker" ? options.workerThinking : undefined) ?? options.thinking,
-		}]));
-		await json(join(agentDir, "lead.json"), { agents });
+		await json(join(agentDir, "lead.json"), { agents: subagentModels(role, options) });
 	}
 }
 
