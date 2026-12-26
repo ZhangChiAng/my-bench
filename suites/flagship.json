@@ -1,0 +1,6 @@
+{
+	"models": [
+		{ "model": "ofox.ai/anthropic/claude-opus-5.5", "thinking": ["low", "high"] },
+		{ "model": "ofox.ai/openai/gpt-6-astra", "thinking": ["low", "high"] }
+	]
+}

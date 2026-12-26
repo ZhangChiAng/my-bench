@@ -1,0 +1,6 @@
+{
+	"models": [
+		{ "model": "ofox.ai/qwen/qwen-flash", "thinking": ["off"] },
+		{ "model": "ofox.ai/deepseek/deepseek-v4.1-flash", "thinking": ["off", "low", "high"] }
+	]
+}
