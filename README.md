@@ -30,7 +30,9 @@ scripts/             手动同步 pi-lead 的脚本
 vendor/pi-lead/      从指定 commit 的工作区白名单复制的固定副本
 images/base/         基础镜像 Dockerfile；上下文是仓库根目录
 tasks/<id>/          prompt.md + task.json，小型题目可附带 repo/
+suites/<name>.json   每份清单指定模型和要测的推理档位
 .cache/sources/      按仓库和提交缓存的 Git 题源，不进 Git
+runs/rounds/<id>/    本轮的计划、模型快照、运行及外层评审记录，不进 Git
 runs/<run-id>/       每次运行的评测记录和按题目配置保留的工作区，不进 Git
 tests/               无网络、无模型调用的 Node 原生测试
 ```
@@ -86,6 +88,65 @@ tasks/my-task/
 
 两种设置都会保留题目、运行配置、会话、用量和 diff。精简只影响新运行结束后的磁盘占用，运行时仍需为完整工作区和 Git 副本留出空间。
 
+## 按清单评测
+
+可以直接告诉外层 Agent “用 cheap 清单跑题目 01，逐档尝试，答对即停”。外层 Agent 按 [AGENTS.md](AGENTS.md) 启动一轮，逐项运行、阅读回答并记录评审。运行器不会自行判断答案正误。
+
+### 维护清单
+
+编辑 [cheap](suites/cheap.json) 或 [flagship](suites/flagship.json)，也可以新增 `suites/<name>.json`。这两份清单仅作示例，模型和档位由你决定。清单只指定主模型和档位，可混用 OFOX 和其他 provider。
+
+```json
+{
+  "models": [
+    { "model": "ofox.ai/deepseek/deepseek-v4.1-flash", "thinking": ["off", "low", "high"] },
+    { "model": "openai-codex/gpt-6-astra", "thinking": ["high", "xhigh"] }
+  ]
+}
+```
+
+文件名使用英文字母、数字、下划线及非首位连字符。使用完整模型 ID，同一清单内每个模型只出现一次，档位数组非空且不得重复。模型按文件顺序执行，同一模型的档位按 pi 的顺序从低到高排列。不同清单可为同一模型选择不同档位。新增模型不会自动参评。
+
+### 启动、执行和恢复
+
+```bash
+node src/cli.ts suite list --json
+node src/cli.ts suite show cheap --json
+node src/cli.ts suite start cheap --task 01 --role plain --stop-on-correct --json
+```
+
+`start` 只做准备，不调用推理服务。每轮绑定一道题和一个角色。常用 `plain`、`scout` 或 `worker`。`lead` 仍需交互终端，子模型跟随当前项。若需要指定不同子模型，用单独的 `run`。清单校验会逐项报告缺失的模型、本地认证或不支持的档位，失败时不发布新计划。
+
+保存 `start` 返回的 `roundId`，用 `cases[].index` 逐项执行。以下示例中 `$roundId` 和 `$runId` 分别来自启动和单次执行的 JSON。
+
+```bash
+node src/cli.ts suite run "$roundId" 1 --dry-run --json
+node src/cli.ts suite run "$roundId" 1 --json
+# 阅读本次 answer.md 并查证后，将结论和依据传入下面的命令
+node src/cli.ts suite review "$roundId" "$runId" --verdict "$verdict" --reason "$reason" --json
+node src/cli.ts suite status "$roundId" --json
+```
+
+预演不计入进度。正式运行一次只执行一项，沿用仓库运行锁和原有的结果格式，`result.json` 与 `meta.json` 新增 `round` 记录轮次 ID、清单名、序号和模型配置摘要。评审结论取 `correct`、`incorrect` 或 `uncertain`，需要附简短依据。每次成功的运行只能评审一次。`review` 和 `status` 返回的 `attempts` 保留每次执行及评审，`cases` 展示各项当前状态。
+
+| 状态 | 操作 |
+|---|---|
+| `pending` | 可以执行 |
+| `failed` | 查看错误并排查，可按原序号重试 |
+| `awaiting-review` | 执行完成，先核对实际模型、档位、回答和证据 |
+| `reviewed` | 已有外层评审结论，查 `attempts[].review` |
+| `blocked` | 答对即停模式下，等待同模型较低档的运行或评审 |
+| `skipped` | 同模型较低档已答对，当前项未测 |
+
+默认保留全部档位。只有指定 `--stop-on-correct`，并且运行完成、`answer.status` 为 `ok`、实际主模型与档位均匹配、外层评审为 `correct`，才跳过同模型更高档。状态中的 `verified` 只核对运行信息和回答提取结果。未测、运行失败、答案错误应分开记录。
+
+### OFOX 同步与快照
+
+- 含 `ofox.ai/` 的轮次由宿主机在 `suite start` 时自动获取一次[公开模型目录](https://ofox.ai/zh/docs/api/openai/models)和协议列表。仅选用未弃用、支持文本生成且上下文和输出上限有效的型号。保留完整 ID，根据协议匹配 Gemini、Anthropic Messages、OpenAI Responses 或 Chat Completions。映射参考固定镜像中的 pi 模型能力，最终用同一镜像查询 `thinkingLevels`。
+- 目录请求固定访问 `https://api.ofox.io`，不传认证。推理使用 pi 已保存的 `ofox.ai` 认证，或由宿主机提供 `OFOX_API_KEY`。配置中仅保存环境变量引用。运行器与宿主机 pi 的 OFOX 插件各自独立，不读取宿主机的 `models.json`。同步失败时停止，重试 `start` 即可。只含其他 provider 的轮次无需连接 OFOX。
+- `runs/rounds/<roundId>/` 保留 `plan.json`、合并仓库默认配置后的 `models.json` 以及 `progress.json`。每项运行校验计划和模型文件摘要，按固定镜像 ID 启动，将模型配置复制到本次 `agent/`。`PI_OFFLINE=1` 禁用 pi 的启动目录更新，显式推理仍需联网。清单和评审记录留在容器外。题目、角色定义、pi 版本、扩展或本轮已执行过的题源树发生变化时，应重新开一轮。
+- 单独的 `run` 若主模型或子模型显式使用 OFOX，会为这次运行同步一次，即使 `--dry-run` 也需要网络和 Docker。使用已有轮次的 `suite run --dry-run` 可复用快照，无需重新同步。
+
 ## 查询模型和推理档位
 
 ```bash
@@ -98,9 +159,13 @@ node src/cli.ts models list --all --json
 
 # 按完整 ID 在全部模型中查找
 node src/cli.ts models show deepseek/deepseek-flash --json
+
+# 加 --with-ofox 临时获取公开目录，不改变已有轮次
+node src/cli.ts models list --with-ofox --provider ofox.ai --all --json
+node src/cli.ts models show ofox.ai/deepseek/deepseek-v4.1-flash --with-ofox --json
 ```
 
-查询使用本地基础镜像，先校验 pi 版本和 pi-lead 快照标识。独立查询容器禁用网络，只读挂载 `config/pi/models.json` 和可选的 `~/.pi/agent/auth.json`，按白名单透传已设置的环境变量。查询不创建评测工作区，不调用模型，也不刷新 OAuth。
+查询使用本地基础镜像，先校验 pi 版本和 pi-lead 快照标识。默认离线，指定 `--with-ofox` 时由宿主机联网获取公开目录。独立查询容器禁用网络，只读挂载仓库或临时生成的模型配置和可选的 `~/.pi/agent/auth.json`，按白名单透传已设置的环境变量。查询不创建评测工作区，不调用模型，也不刷新 OAuth。
 
 两条命令的 JSON 均含 `schemaVersion`、`piVersion`、`imageId` 和 `models` 数组。每个模型包含完整 `model`、`available`、`reasoning`、按 pi 顺序排列的 `thinkingLevels`、`contextWindow` 和 `maxTokens`。`list` 无匹配时返回空数组，`show` 找不到精确 ID 时以非零状态退出。
 
