@@ -3,16 +3,17 @@ import { pathToFileURL } from "node:url";
 import { assertNode22, THINKING_LEVELS } from "./common.ts";
 import type { RunOptions, Thinking } from "./common.ts";
 import { queryModels } from "./models.ts";
-import { roundStatus, runCase, startRound } from "./rounds.ts";
+import { recordReview, roundStatus, runCase, startRound } from "./rounds.ts";
 import { run } from "./run.ts";
 import { listSuites, loadSuite } from "./suites.ts";
 
 const HELP = `用法：
   node src/cli.ts suite list [--json]
   node src/cli.ts suite show <name> [--json]
-  node src/cli.ts suite start <name> --task <id> --role <role> [--json]
+  node src/cli.ts suite start <name> --task <id> --role <role> [--stop-on-correct] [--json]
   node src/cli.ts suite status <roundId> [--json]
   node src/cli.ts suite run <roundId> <index> [--dry-run] [--json]
+  node src/cli.ts suite review <roundId> <runId> --verdict <correct|incorrect|uncertain> --reason <依据> [--json]
   node src/cli.ts models list [--provider <provider>] [--all] [--with-ofox] [--json]
   node src/cli.ts models show <provider/id> [--with-ofox] [--json]
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
@@ -22,6 +23,7 @@ const HELP = `用法：
 
 suite start 校验清单并固定本轮模型和镜像，含 OFOX 时自动联网同步，不调用模型。
 suite run 每次只执行一个配置，序号从 1 开始，复用本轮快照。
+suite review 记录外层评审。--stop-on-correct 仅在核对通过且评审正确时跳过同一模型更高档。
 models 默认使用基础镜像离线查询。--with-ofox 额外联网获取 OFOX 的公开目录。
 list 默认列出本地有认证配置的模型，--all 包含未配置的模型。
 show 按完整 ID 查询推理档位。--json 只向 stdout 写入一个 JSON 对象。
@@ -92,19 +94,23 @@ async function suiteCommand(argv: string[]) {
 		args, allowPositionals: true, strict: true,
 		options: {
 			json: { type: "boolean" },
-			...(command === "start" && { task: { type: "string" }, role: { type: "string" } }),
+			...(command === "start" && { task: { type: "string" }, role: { type: "string" }, "stop-on-correct": { type: "boolean" } }),
 			...(command === "run" && { "dry-run": { type: "boolean" } }),
+			...(command === "review" && { verdict: { type: "string" }, reason: { type: "string" } }),
 		},
 	});
-	const [id, index] = positionals;
+	const [id, target] = positionals;
 	if (command === "list" && !positionals.length) return { schemaVersion: 1, suites: await listSuites() };
 	if (command === "show" && positionals.length === 1) return { schemaVersion: 1, suite: await loadSuite(id) };
 	if (command === "start" && positionals.length === 1 && values.task && values.role) {
-		return startRound(id, values.task, values.role);
+		return startRound(id, values.task, values.role, values["stop-on-correct"]);
 	}
 	if (command === "status" && positionals.length === 1) return roundStatus(id);
-	if (command === "run" && positionals.length === 2 && /^[1-9]\d*$/.test(index)) {
-		return runCase(id, Number(index), { json: values.json, dryRun: values["dry-run"] });
+	if (command === "run" && positionals.length === 2 && /^[1-9]\d*$/.test(target)) {
+		return runCase(id, Number(target), { json: values.json, dryRun: values["dry-run"] });
+	}
+	if (command === "review" && positionals.length === 2 && values.verdict && values.reason) {
+		return recordReview(id, target, values.verdict, values.reason);
 	}
 	throw new Error("suite 命令或参数无效，用 --help 查看用法");
 }

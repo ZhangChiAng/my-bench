@@ -40,9 +40,11 @@ export async function startRound(name: string, task: string, role: string, stopO
 
 type Plan = Omit<Awaited<ReturnType<typeof startRound>>, "roundId" | "roundDir">;
 type Result = Awaited<ReturnType<typeof runOnce>>;
+const VERDICTS = ["correct", "incorrect", "uncertain"] as const;
 type Attempt = Pick<Result, "runId" | "status" | "actualModel" | "actualThinking" | "baselineTree"> & {
 	index: number;
 	answerStatus: Result["answer"]["status"];
+	review?: { verdict: typeof VERDICTS[number]; reason: string; reviewedAt: string };
 };
 
 async function loadRound(roundId: string) {
@@ -69,22 +71,54 @@ async function saveAttempts(dir: string, attempts: Attempt[]) {
 	await rename(join(dir, "progress.tmp"), join(dir, "progress.json"));
 }
 
+// Only an explicit external review of the requested configuration may stop testing this model.
+function caseStates(plan: Plan, attempts: Attempt[]) {
+	const stopped = new Set<string>();
+	const waiting = new Set<string>();
+	return plan.cases.map(c => {
+		const last = attempts.findLast(a => a.index === c.index);
+		if (!last) {
+			if (plan.stopOnCorrect && stopped.has(c.model)) return { ...c, status: "skipped" };
+			if (plan.stopOnCorrect && waiting.has(c.model)) return { ...c, status: "blocked" };
+			waiting.add(c.model);
+			return { ...c, status: "pending" };
+		}
+		const verified = last.status === "completed" && last.answerStatus === "ok"
+			&& last.actualModel === c.model && last.actualThinking === c.thinking;
+		if (verified && last.review?.verdict === "correct") stopped.add(c.model);
+		if (last.status === "completed" && !last.review) waiting.add(c.model);
+		const status = last.status === "failed" ? "failed" : last.review ? "reviewed" : "awaiting-review";
+		return { ...c, status, runId: last.runId, verified, verdict: last.review?.verdict };
+	});
+}
+
 export async function roundStatus(roundId: string) {
 	const { dir, plan, attempts } = await loadRound(roundId);
-	const cases = plan.cases.map(c => {
-		const last = attempts.findLast(a => a.index === c.index);
-		return { ...c, status: last?.status ?? "pending", runId: last?.runId };
-	});
+	const cases = caseStates(plan, attempts);
 	return { ...plan, roundId, roundDir: dir, cases, attempts };
+}
+
+export async function recordReview(roundId: string, runId: string, value: string, reason: string) {
+	const verdict = VERDICTS.find(v => v === value);
+	if (!verdict || !reason.trim()) throw new Error("请提供 correct、incorrect 或 uncertain 和非空评审依据");
+	return withRunLock(async () => {
+		const { dir, attempts } = await loadRound(roundId);
+		const attempt = attempts.find(a => a.runId === runId);
+		if (!attempt || attempt.status !== "completed") throw new Error("只能评审本轮已完成的运行");
+		if (attempt.review) throw new Error("已记录该运行的评审");
+		attempt.review = { verdict, reason, reviewedAt: new Date().toISOString() };
+		await saveAttempts(dir, attempts);
+		return roundStatus(roundId);
+	});
 }
 
 export async function runCase(roundId: string, index: number, flags: { json?: boolean; dryRun?: boolean }) {
 	const execute = async () => {
 		const { plan, models, dir, attempts } = await loadRound(roundId);
-		const item = plan.cases.find(c => c.index === index);
+		const item = caseStates(plan, attempts).find(c => c.index === index);
 		if (!item) throw new Error("评测序号无效");
-		if (!flags.dryRun && attempts.some(a => a.index === index && a.status === "completed")) {
-			throw new Error("该配置已完成，请用 suite status 查看记录");
+		if (!flags.dryRun && !["pending", "failed"].includes(item.status)) {
+			throw new Error(`该配置当前为 ${item.status}，请用 suite status 查看记录`);
 		}
 		const { task, role, imageId, inputHash, modelsSha256 } = plan;
 		const result = await runOnce({ task, role, model: item.model, thinking: item.thinking, ...flags }, {

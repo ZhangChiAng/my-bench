@@ -120,3 +120,33 @@ test("round preflight rejects invalid suites and leaves no stale plan after sync
 	assert.match(cli(["status", native.roundId], 1).errors[0], /计划被修改/);
 	assert.match(cli(["status", "../escape"], 1).errors[0], /ID 无效/);
 });
+
+test("stop-on-correct requires an explicit review, only skips higher levels of the same model and never reruns completed items", async t => {
+	const { cli, start } = await fixture(t);
+	const { roundId } = cli([...start, "--stop-on-correct"]);
+	assert.match(cli(["run", roundId, "2"], 1).errors[0], /blocked/);
+	const { runId } = cli(["run", roundId, "1"]);
+	assert.match(cli(["run", roundId, "1"], 1).errors[0], /awaiting-review/);
+	assert.match(cli(["run", roundId, "2"], 1).errors[0], /blocked/);
+	const review = ["review", roundId, runId, "--verdict", "correct", "--reason", "Checked source evidence"];
+	const status = cli(review);
+	assert.deepEqual(status.cases.map((c: any) => c.status), ["reviewed", "skipped", "pending"]);
+	assert.equal(status.attempts[0].review.reason, "Checked source evidence");
+	assert.match(cli(review, 1).errors[0], /已记录/);
+	assert.match(cli(["run", roundId, "2"], 1).errors[0], /skipped/);
+	assert.equal(cli(["run", roundId, "3"]).actualModel, other);
+});
+
+test("failed runs remain retryable and a different actual thinking level cannot trigger skipping", async t => {
+	const { cli, start } = await fixture(t);
+	const { roundId } = cli([...start, "--stop-on-correct"]);
+	const failed = cli(["run", roundId, "1"], 17, { FAIL_RUN: "1" });
+	assert.equal(failed.status, "failed");
+	const verdict = ["--verdict", "correct", "--reason", "Evidence"];
+	assert.match(cli(["review", roundId, failed.runId, ...verdict], 1).errors[0], /已完成/);
+	const { runId } = cli(["run", roundId, "1"], 0, { ACTUAL: "high" });
+	const status = cli(["review", roundId, runId, ...verdict]);
+	assert.equal(status.cases[0].verified, false);
+	assert.equal(status.cases[1].status, "pending");
+	assert.equal(status.attempts.length, 2);
+});
