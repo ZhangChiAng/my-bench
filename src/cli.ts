@@ -3,9 +3,16 @@ import { pathToFileURL } from "node:url";
 import { assertNode22, THINKING_LEVELS } from "./common.ts";
 import type { RunOptions, Thinking } from "./common.ts";
 import { queryModels } from "./models.ts";
+import { roundStatus, runCase, startRound } from "./rounds.ts";
 import { run } from "./run.ts";
+import { listSuites, loadSuite } from "./suites.ts";
 
 const HELP = `用法：
+  node src/cli.ts suite list [--json]
+  node src/cli.ts suite show <name> [--json]
+  node src/cli.ts suite start <name> --task <id> --role <role> [--json]
+  node src/cli.ts suite status <roundId> [--json]
+  node src/cli.ts suite run <roundId> <index> [--dry-run] [--json]
   node src/cli.ts models list [--provider <provider>] [--all] [--with-ofox] [--json]
   node src/cli.ts models show <provider/id> [--with-ofox] [--json]
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
@@ -13,6 +20,8 @@ const HELP = `用法：
     [--scout-model <provider/id> --worker-model <provider/id>]
     [--scout-thinking <level> --worker-thinking <level>]
 
+suite start 校验清单并固定本轮模型和镜像，含 OFOX 时自动联网同步，不调用模型。
+suite run 每次只执行一个配置，序号从 1 开始，复用本轮快照。
 models 默认使用基础镜像离线查询。--with-ofox 额外联网获取 OFOX 的公开目录。
 list 默认列出本地有认证配置的模型，--all 包含未配置的模型。
 show 按完整 ID 查询推理档位。--json 只向 stdout 写入一个 JSON 对象。
@@ -77,11 +86,41 @@ export function parseModelsCli(argv: string[]) {
 
 const direct = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
+async function suiteCommand(argv: string[]) {
+	const [command, ...args] = argv;
+	const { values, positionals } = parseArgs({
+		args, allowPositionals: true, strict: true,
+		options: {
+			json: { type: "boolean" },
+			...(command === "start" && { task: { type: "string" }, role: { type: "string" } }),
+			...(command === "run" && { "dry-run": { type: "boolean" } }),
+		},
+	});
+	const [id, index] = positionals;
+	if (command === "list" && !positionals.length) return { schemaVersion: 1, suites: await listSuites() };
+	if (command === "show" && positionals.length === 1) return { schemaVersion: 1, suite: await loadSuite(id) };
+	if (command === "start" && positionals.length === 1 && values.task && values.role) {
+		return startRound(id, values.task, values.role);
+	}
+	if (command === "status" && positionals.length === 1) return roundStatus(id);
+	if (command === "run" && positionals.length === 2 && /^[1-9]\d*$/.test(index)) {
+		return runCase(id, Number(index), { json: values.json, dryRun: values["dry-run"] });
+	}
+	throw new Error("suite 命令或参数无效，用 --help 查看用法");
+}
+
 export async function main(argv: string[]): Promise<number> {
 	const json = argv.includes("--json");
 	try {
 		if (direct) assertNode22();
-		if (argv[0] === "models") {
+		if (argv[0] === "suite") {
+			if (!argv.includes("--help") && !argv.includes("-h")) {
+				const result = await suiteCommand(argv.slice(1));
+				if (json) console.log(JSON.stringify(result));
+				else if (!("exitCode" in result)) console.log(JSON.stringify(result, null, 2));
+				return "exitCode" in result ? result.exitCode || (result.status === "failed" ? 1 : 0) : 0;
+			}
+		} else if (argv[0] === "models") {
 			const options = parseModelsCli(argv.slice(1));
 			if (options) {
 				const result = await queryModels(options);
