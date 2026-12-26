@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { copyTree, git, json, ROOT } from "../src/common.ts";
-import { dockerArgs, finishRun, prepareRun } from "../src/run.ts";
+import { dockerArgs, finishRun, inputHash, prepareRun, readRunInputs } from "../src/run.ts";
 import { sourceCachePath } from "../src/sources.ts";
 
 const options = { task: "fixture", role: "plain", model: "provider/model", thinking: "off" } as const;
@@ -132,4 +132,23 @@ test("summaries do not infer a requested model or thinking level for mixed sessi
 	assert.equal(summary.usage?.estimatedCostUsd, 0.5);
 	assert.deepEqual(summary.answer, { status: "ok", session: "main.jsonl", line: 2, entryId: "1" });
 	assert.doesNotMatch(JSON.stringify(summary), /Private answer/);
+});
+
+test("round runs pin model definitions and image without mounting the plan", async (t) => {
+	const { root, task } = await fixture(t);
+	await json(task, { repo: null });
+	const snapshot = {
+		round: { id: "round-test", suite: "test", index: 1, modelsSha256: "fixture" },
+		imageId: "sha256:fixture", models: '{"providers":{"custom":{}}}', inputHash: await inputHash(await readRunInputs(options, root)),
+	};
+	const prepared = await prepareRun({ ...options, dryRun: true }, root, snapshot);
+	assert.equal(await readFile(join(prepared.runDir, "agent/models.json"), "utf8"), snapshot.models);
+	assert.equal(prepared.meta.imageId, snapshot.imageId);
+	assert.deepEqual(prepared.meta.round, snapshot.round);
+	const args = dockerArgs(prepared.config);
+	assert.ok(args.includes("PI_OFFLINE=1"));
+	assert.ok(args.includes(snapshot.imageId));
+	assert.ok(!args.join(" ").includes("round-test"));
+	await writeFile(join(root, "tasks/fixture/prompt.md"), "new prompt");
+	await assert.rejects(prepareRun({ ...options, dryRun: true }, root, snapshot), /题目或运行环境/);
 });

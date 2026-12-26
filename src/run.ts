@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BASE_IMAGE, copyTree, git, inside, json, PI_VERSION, ROOT, safeSegment, shellCommand, treeHash } from "./common.ts";
@@ -19,6 +19,7 @@ export interface ContainerConfig {
 	pi: string[];
 	interactive: boolean;
 	hidePiLead?: boolean;
+	fixedCatalog?: boolean;
 	authPath?: string;
 	envNames: string[];
 	name: string;
@@ -38,6 +39,7 @@ export function dockerArgs(config: ContainerConfig): string[] {
 	}
 	if (config.hidePiLead) args.push("--tmpfs", "/opt/pi-lead:ro,size=64k");
 	args.push("-e", "PI_CODING_AGENT_DIR=/agent");
+	if (config.fixedCatalog) args.push("-e", "PI_OFFLINE=1");
 	for (const name of config.envNames) args.push("-e", name);
 	args.push(config.image, "pi", ...config.pi);
 	return args;
@@ -135,8 +137,23 @@ export async function readRunInputs(options: Pick<RunOptions, "task" | "role">, 
 	return { task, repo, policy, prompt, vendor, role, image: task.image ?? BASE_IMAGE };
 }
 
-export async function prepareRun(options: RunOptions, root = ROOT) {
-	const { repo, policy, prompt, vendor, role, image } = await readRunInputs(options, root);
+export interface RunSnapshot {
+	round: { id: string; suite: string; index: number; modelsSha256: string };
+	models: string;
+	imageId: string;
+	inputHash: string;
+	baselineTree?: string;
+}
+
+export async function inputHash({ task, prompt, role, vendor }: Awaited<ReturnType<typeof readRunInputs>>) {
+	const extensions = await treeHash(join(ROOT, "config/pi/extensions"));
+	return createHash("sha256").update(JSON.stringify([task, prompt, role, vendor.sha256, PI_VERSION, extensions])).digest("hex");
+}
+
+export async function prepareRun(options: RunOptions, root = ROOT, snapshot?: RunSnapshot) {
+	const inputs = await readRunInputs(options, root);
+	if (snapshot && snapshot.inputHash !== await inputHash(inputs)) throw new Error("题目或运行环境已变化，请重新开始一轮评测");
+	const { repo, policy, prompt, vendor, role, image } = inputs;
 	if (options.interactive && !role.interactive && role.name !== "plain") throw new Error(`${role.name} 角色仅支持单次模式，不能使用 --interactive`);
 	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
 	const interactive = Boolean(options.interactive || role.interactive);
@@ -152,21 +169,24 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	const baseline = await initializeWorkspace(repo, runDir, { root, dryRun: options.dryRun });
 	const workspace = join(runDir, "workspace");
 	const baselineTree = git(workspace, ["rev-parse", "HEAD^{tree}"]);
+	if (snapshot?.baselineTree && baselineTree !== snapshot.baselineTree) throw new Error("题源初始树与本轮已有运行不一致");
 	const shouldCheck = policy === "if-unchanged" && !options.dryRun;
 	const initialFingerprint = shouldCheck ? await fingerprintWorkspace(workspace).catch(() => undefined) : undefined;
 	// Runner-owned defaults only; never copy the host's pi configuration.
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
+	if (snapshot) await writeFile(join(runDir, "agent/models.json"), snapshot.models);
 	await prepareRole(join(runDir, "agent"), role, options);
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
 	const config: ContainerConfig = {
-		runDir, image, interactive, hidePiLead, pi: piArgs(role, options, prompt),
+		runDir, image: snapshot?.imageId ?? image, interactive, hidePiLead, pi: piArgs(role, options, prompt), fixedCatalog: Boolean(snapshot),
 		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
 	};
 	const meta = {
 		task: options.task, role: options.role, model: options.model, thinking: options.thinking, interactive,
 		repo: typeof repo === "string" ? undefined : repo, baselineTree,
 		cleanup: { policy, status: shouldCheck ? "pending" : "kept", reason: options.dryRun ? "dry-run" : shouldCheck ? "" : "按配置保留" },
-		piVersion: PI_VERSION, piLead: vendor, image, imageId: null as string | null, baseline,
+		piVersion: PI_VERSION, piLead: vendor, image, imageId: snapshot?.imageId ?? null, baseline,
+		round: snapshot?.round,
 		subagents: role.subagents ? JSON.parse(await readFile(join(runDir, "agent/lead.json"), "utf8")).agents : undefined,
 		roleSource: role.source, roleTools: role.tools, envNames: config.envNames, authMounted: Boolean(config.authPath),
 		createdAt: new Date().toISOString(), startedAt: null as string | null, endedAt: null as string | null,
@@ -224,11 +244,11 @@ export async function run(options: RunOptions) {
 }
 
 /** Caller holds the run lock for the entire operation, including round bookkeeping. */
-export async function runOnce(options: RunOptions) {
+export async function runOnce(options: RunOptions, snapshot?: RunSnapshot) {
 	const log = options.json ? console.error : console.log;
 	const terminal = options.json ? process.stderr : process.stdout;
 	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !terminal.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
-	const prepared = await prepareRun(options);
+	const prepared = await prepareRun(options, ROOT, snapshot);
 	const { runDir, config, meta } = prepared;
 	await json(join(runDir, "meta.json"), meta);
 	log(`产物目录：${runDir}`);
@@ -242,6 +262,7 @@ export async function runOnce(options: RunOptions) {
 	const started = performance.now();
 	try {
 		meta.imageId = inspectImage(config.image, meta.piLead.sha256);
+		if (snapshot && meta.imageId !== snapshot.imageId) throw new Error("实际镜像与本轮快照不一致");
 		config.image = meta.imageId;
 		const args = dockerArgs(config);
 		await json(join(runDir, "command.json"), { command: "docker", args });
