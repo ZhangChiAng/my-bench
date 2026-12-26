@@ -112,7 +112,7 @@ async function executeDocker(args: string[], interactive: boolean, runDir: strin
 	}
 }
 
-export async function prepareRun(options: RunOptions, root = ROOT) {
+export async function readRunInputs(options: Pick<RunOptions, "task" | "role">, root = ROOT) {
 	if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(options.task)) throw new Error("task 必须是 tasks/ 下的单个目录名");
 	const taskDir = join(root, "tasks", options.task);
 	if (!inside(join(root, "tasks"), await realpath(taskDir))) throw new Error("题目目录不能指向 tasks/ 外部");
@@ -132,6 +132,11 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	if (await treeHash(vendorDir) !== vendor.sha256) throw new Error("vendor/pi-lead 内容与 VENDOR.json 不符，请通过同步脚本更新");
 	const role = (await loadRoles(vendorDir)).get(options.role);
 	if (!role) throw new Error(`未知角色：${options.role}`);
+	return { task, repo, policy, prompt, vendor, role, image: task.image ?? BASE_IMAGE };
+}
+
+export async function prepareRun(options: RunOptions, root = ROOT) {
+	const { repo, policy, prompt, vendor, role, image } = await readRunInputs(options, root);
 	if (options.interactive && !role.interactive && role.name !== "plain") throw new Error(`${role.name} 角色仅支持单次模式，不能使用 --interactive`);
 	if (!role.subagents && [options.scoutModel, options.workerModel, options.scoutThinking, options.workerThinking].some(Boolean)) throw new Error("子 agent 参数只适用于 lead 角色");
 	const interactive = Boolean(options.interactive || role.interactive);
@@ -153,7 +158,6 @@ export async function prepareRun(options: RunOptions, root = ROOT) {
 	await copyTree(join(ROOT, "config/pi"), join(runDir, "agent"));
 	await prepareRole(join(runDir, "agent"), role, options);
 	await writeFile(join(runDir, "prompt.md"), prompt, { mode: 0o600 });
-	const image = task.image ?? BASE_IMAGE;
 	const config: ContainerConfig = {
 		runDir, image, interactive, hidePiLead, pi: piArgs(role, options, prompt),
 		authPath: await authFile(), envNames: providerEnvNames(), name: `my-bench-${randomUUID()}`,
@@ -199,59 +203,62 @@ export async function finishRun(prepared: Awaited<ReturnType<typeof prepareRun>>
 	return writeResult(prepared, collected?.answer ?? { status: "invalid", reason: "会话收集失败" }, collected?.usage);
 }
 
+export async function withRunLock<T>(action: () => Promise<T>): Promise<T> {
+	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
+	const lockPath = join(ROOT, "runs/.run.lock");
+	const lock = await open(lockPath, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "EEXIST") throw new Error("已有运行锁 runs/.run.lock；不要并发刷新 OAuth。确认无运行后可手动删除旧锁。");
+		throw error;
+	});
+	try {
+		await lock.writeFile(`${process.pid}\n`);
+		return await action();
+	} finally {
+		await lock.close();
+		await rm(lockPath, { force: true });
+	}
+}
+
 export async function run(options: RunOptions) {
+	return options.dryRun ? runOnce(options) : withRunLock(() => runOnce(options));
+}
+
+/** Caller holds the run lock for the entire operation, including round bookkeeping. */
+export async function runOnce(options: RunOptions) {
 	const log = options.json ? console.error : console.log;
 	const terminal = options.json ? process.stderr : process.stdout;
 	if (!options.dryRun && (options.interactive || options.role === "lead") && (!process.stdin.isTTY || !terminal.isTTY)) throw new Error("交互模式需要真实终端；请在终端中运行");
-	await mkdir(join(ROOT, "runs"), { recursive: true, mode: 0o700 });
-	const lockPath = join(ROOT, "runs/.run.lock");
-	let locked = false;
-	if (!options.dryRun) {
-		try {
-			const lock = await open(lockPath, "wx", 0o600);
-			locked = true;
-			await lock.writeFile(`${process.pid}\n`);
-			await lock.close();
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("已有运行锁 runs/.run.lock；不要并发刷新 OAuth。确认无运行后可手动删除旧锁。");
-			throw error;
-		}
+	const prepared = await prepareRun(options);
+	const { runDir, config, meta } = prepared;
+	await json(join(runDir, "meta.json"), meta);
+	log(`产物目录：${runDir}`);
+	if (options.dryRun) {
+		const args = dockerArgs(config);
+		await json(join(runDir, "command.json"), { command: "docker", args });
+		if (!options.json) log(shellCommand("docker", args));
+		return await writeResult(prepared, { status: "not-run" });
 	}
+	meta.startedAt = new Date().toISOString();
+	const started = performance.now();
 	try {
-		const prepared = await prepareRun(options);
-		const { runDir, config, meta } = prepared;
+		meta.imageId = inspectImage(config.image, meta.piLead.sha256);
+		config.image = meta.imageId;
+		const args = dockerArgs(config);
+		await json(join(runDir, "command.json"), { command: "docker", args });
+		meta.status = "running";
 		await json(join(runDir, "meta.json"), meta);
-		log(`产物目录：${runDir}`);
-		if (options.dryRun) {
-			const args = dockerArgs(config);
-			await json(join(runDir, "command.json"), { command: "docker", args });
-			if (!options.json) log(shellCommand("docker", args));
-			return await writeResult(prepared, { status: "not-run" });
-		}
-		meta.startedAt = new Date().toISOString();
-		const started = performance.now();
-		try {
-			meta.imageId = inspectImage(config.image, meta.piLead.sha256);
-			config.image = meta.imageId;
-			const args = dockerArgs(config);
-			await json(join(runDir, "command.json"), { command: "docker", args });
-			meta.status = "running";
-			await json(join(runDir, "meta.json"), meta);
-			if (!options.json) log(shellCommand("docker", args));
-			const outcome = await executeDocker(args, config.interactive, runDir, config.name, options.json);
-			meta.exitCode = outcome.exitCode;
-			meta.signal = outcome.signal;
-			if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
-		} catch (error) {
-			meta.errors.push((error as Error).message);
-		}
-		meta.endedAt = new Date().toISOString();
-		meta.durationMs = Math.round(performance.now() - started);
-		const summary = await finishRun(prepared, log);
-		log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
-		for (const error of meta.errors) console.error(error);
-		return summary;
-	} finally {
-		if (locked) await rm(lockPath, { force: true });
+		if (!options.json) log(shellCommand("docker", args));
+		const outcome = await executeDocker(args, config.interactive, runDir, config.name, options.json);
+		meta.exitCode = outcome.exitCode;
+		meta.signal = outcome.signal;
+		if (outcome.signal) meta.errors.push(`运行被信号中断：${outcome.signal}`);
+	} catch (error) {
+		meta.errors.push((error as Error).message);
 	}
+	meta.endedAt = new Date().toISOString();
+	meta.durationMs = Math.round(performance.now() - started);
+	const summary = await finishRun(prepared, log);
+	log(`容器退出码：${meta.exitCode ?? "未启动"}；状态：${meta.status}`);
+	for (const error of meta.errors) console.error(error);
+	return summary;
 }
