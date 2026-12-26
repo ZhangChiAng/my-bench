@@ -58,8 +58,23 @@ test("OFOX filters deprecated, non-chat and incomplete entries and keeps the exa
 	assert.equal(provider.models[1].api, "openai-responses");
 });
 
+test("live OFOX capabilities constrain pi defaults and binary reasoning switches", () => {
+	const rows = [
+		{ ...entry, supported_parameters: ["tools"] },
+		{ ...entry, id: "moonshotai/kimi-k2.7-code" },
+	];
+	const [simple, toggle] = ofoxProvider({ ...catalog, rows }, [
+		{ model: entry.id, reasoning: true, thinkingLevelMap: { max: "max" } },
+		{ model: rows[1].id, reasoning: true, thinkingLevelMap: { off: null } },
+	]).models;
+	assert.equal(simple.reasoning, false);
+	assert.equal(simple.thinkingLevelMap, undefined);
+	assert.equal(toggle.thinkingLevelMap?.off, null);
+	assert.equal(toggle.thinkingLevelMap?.low, null);
+});
+
 test("OFOX refuses empty, malformed, duplicate and failed catalogs without returning transport secrets", async () => {
-	for (const rows of [[], [entry, entry], [{ ...entry, id: "a/../b" }], [{ ...entry, pricing: { ...entry.pricing, prompt: "-2" } }]]) {
+	for (const rows of [[], [entry, entry], [entry, { ...entry, id: "demo/MODEL" }], [{ ...entry, id: "a/../b" }], [{ ...entry, pricing: { ...entry.pricing, prompt: "-2" } }]]) {
 		assert.throws(() => ofoxProvider({ ...catalog, rows }, []), /OFOX/);
 	}
 	for (const response of [new Response("private", { status: 403 }), new Response("private"), Response.json({ data: [] })]) {

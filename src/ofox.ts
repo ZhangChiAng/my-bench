@@ -111,19 +111,23 @@ export function ofoxProvider(catalog: Catalog, profiles: Profile[]) {
 		const { id, architecture, pricing } = row;
 		if (row.is_deprecated || !architecture.input_modalities.includes("text") || !architecture.output_modalities.includes("text")
 			|| !row.supported_endpoints.some(e => e === CHAT || e === RESPONSES)) continue;
-		if (!/^[\w-]+\/[\w][\w.:-]*$/.test(id) || seen.has(id) || !strings(row.supported_parameters)) {
+		// pi resolves names case-insensitively. Ambiguous IDs must not silently select a sibling.
+		if (!/^[\w-]+\/[\w][\w.:-]*$/.test(id) || seen.has(id.toLowerCase()) || !strings(row.supported_parameters)) {
 			throw new Error("OFOX 聊天模型 ID 重复或元数据无效");
 		}
-		seen.add(id);
+		seen.add(id.toLowerCase());
 		const contextWindow = row.context_length || row.top_provider?.context_length;
 		const maxTokens = row.top_provider?.max_completion_tokens;
 		if (!contextWindow || !maxTokens || !Number.isSafeInteger(contextWindow) || !Number.isSafeInteger(maxTokens)
 			|| contextWindow < 1 || maxTokens < 1) continue;
 		const profile = byId.get(profileId(id));
-		const reasoning = profile?.reasoning ?? row.supported_parameters.includes("reasoning");
+		// An older pi profile must not restore a capability removed by the gateway.
+		const reasoning = profile?.reasoning !== false && row.supported_parameters.some(p => p === "reasoning" || p === "reasoning_effort");
 		// A boolean reasoning switch doesn't advertise distinct effort levels.
 		const toggleOnly = /^(qwen\/|.*\/kimi-k2)/.test(id);
-		const thinkingLevelMap = profile?.thinkingLevelMap ?? (toggleOnly ? { minimal: null, low: null, medium: null } : undefined);
+		const thinkingLevelMap = toggleOnly
+			? { ...profile?.thinkingLevelMap, minimal: null, low: null, medium: null, xhigh: null, max: null }
+			: profile?.thinkingLevelMap;
 		models.push({
 			id, ...protocol(row, catalog, profile), contextWindow, maxTokens, reasoning,
 			thinkingLevelMap: reasoning ? thinkingLevelMap : undefined,
