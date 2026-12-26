@@ -10,6 +10,7 @@ import type { ModelInfo } from "../src/models.ts";
 test("model CLI accepts exact nested IDs and rejects invalid combinations", () => {
 	assert.deepEqual(parseModelsCli(["show", "provider/team/model:v2", "--json"]), { model: "provider/team/model:v2" });
 	assert.deepEqual(parseModelsCli(["list", "--all", "--provider", "a"]), { all: true, provider: "a" });
+	assert.deepEqual(parseModelsCli(["show", "ofox.ai/a/b", "--with-ofox"]), { model: "ofox.ai/a/b", withOfox: true });
 	for (const args of [[], ["show"], ["show", "m"], ["show", "p/m", "--all"], ["list", "--provider", "a/b"], ["list", "--thinking", "low"]]) {
 		assert.throws(() => parseModelsCli(args));
 	}
@@ -24,7 +25,7 @@ test("model query runs the offline probe, forwards names only and filters by exa
 	function query(args: string[], exitCode = 0) {
 		const script = 'import { main } from "./src/cli.ts"; process.exitCode = await main(process.argv.slice(1));';
 		const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script, "--", "models", ...args, "--json"], {
-			cwd: ROOT, encoding: "utf8", env: { PATH: dir, HOME: dir, OPENAI_API_KEY: "secret-value", EXTRA_KEY: "private" },
+			cwd: ROOT, encoding: "utf8", env: { PATH: dir, HOME: dir, OPENAI_API_KEY: "secret-value", OFOX_API_KEY: "secret-value", EXTRA_KEY: "private" },
 		});
 		assert.equal(child.status, exitCode, child.stderr + child.stdout);
 		assert.doesNotMatch(child.stderr + child.stdout, /secret-value/);
@@ -68,7 +69,7 @@ exec "${process.execPath}" "$@"
 	const args = (await readFile(join(dir, "args"), "utf8")).split("\n");
 	assert.equal(args[args.indexOf("--network") + 1], "none");
 	assert.ok(args.includes("PI_OFFLINE=1") && args.includes("PI_CODING_AGENT_DIR=/agent"));
-	assert.ok(args.includes("OPENAI_API_KEY") && !args.includes("EXTRA_KEY"));
+	assert.ok(args.includes("OPENAI_API_KEY") && args.includes("OFOX_API_KEY") && !args.includes("EXTRA_KEY"));
 	assert.ok(!args.join(" ").includes("secret-value"));
 	assert.deepEqual(args.flatMap((arg, i) => arg === "-v" ? [args[i + 1]] : []), [`${join(ROOT, "config/pi/models.json")}:/agent/models.json:ro`]);
 	await mkdir(join(dir, ".pi/agent"), { recursive: true });

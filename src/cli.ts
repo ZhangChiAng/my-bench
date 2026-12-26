@@ -6,14 +6,15 @@ import { queryModels } from "./models.ts";
 import { run } from "./run.ts";
 
 const HELP = `用法：
-  node src/cli.ts models list [--provider <provider>] [--all] [--json]
-  node src/cli.ts models show <provider/id> [--json]
+  node src/cli.ts models list [--provider <provider>] [--all] [--with-ofox] [--json]
+  node src/cli.ts models show <provider/id> [--with-ofox] [--json]
   node src/cli.ts run --task <id> --role <role> --model <provider/id> --thinking <level>
     [--dry-run] [--interactive] [--json]
     [--scout-model <provider/id> --worker-model <provider/id>]
     [--scout-thinking <level> --worker-thinking <level>]
 
-models 使用基础镜像离线查询。list 默认列出本地有认证配置的模型，--all 包含未配置的模型。
+models 默认使用基础镜像离线查询。--with-ofox 额外联网获取 OFOX 的公开目录。
+list 默认列出本地有认证配置的模型，--all 包含未配置的模型。
 show 按完整 ID 查询推理档位。--json 只向 stdout 写入一个 JSON 对象。
 角色：plain、lead，以及 vendor/pi-lead/agents/*.md（目前 scout、worker）。
 lead 固定交互 TUI；plain 默认单次 JSON，可用 --interactive 进入交互 TUI；scout/worker 固定单次 JSON。
@@ -59,17 +60,17 @@ export function parseModelsCli(argv: string[]) {
 	const { values, positionals } = parseArgs({
 		args: argv, allowPositionals: true, strict: true,
 		options: {
-			all: { type: "boolean" }, provider: { type: "string" }, json: { type: "boolean" },
+			all: { type: "boolean" }, provider: { type: "string" }, json: { type: "boolean" }, "with-ofox": { type: "boolean" },
 			help: { type: "boolean", short: "h" },
 		},
 	});
 	if (values.help) return undefined;
 	if (positionals[0] === "list" && positionals.length === 1) {
 		if (values.provider !== undefined && !/^[a-zA-Z0-9_.-]+$/.test(values.provider)) throw new Error("provider 无效");
-		return { provider: values.provider, all: values.all };
+		return { provider: values.provider, all: values.all, ...(values["with-ofox"] && { withOfox: true }) };
 	}
 	if (positionals[0] === "show" && positionals.length === 2 && !values.all && values.provider === undefined) {
-		return { model: model(positionals[1], true) };
+		return { model: model(positionals[1], true), ...(values["with-ofox"] && { withOfox: true }) };
 	}
 	throw new Error("用法：models list [--provider <provider>] [--all] 或 models show <provider/id>");
 }
